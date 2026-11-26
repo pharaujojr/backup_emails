@@ -1,515 +1,333 @@
-<!doctype html>
-<html lang="pt-BR">
-<head>
-  <meta charset="utf-8"/>
-  <meta name="viewport" content="width=device-width, initial-scale=1"/>
-  <title>Mail Archive</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}"/>
-</head>
-<body>
-<div class="app">
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}{{ selected or 'Visão geral' }}{% endblock %}
 
-  {% with messages = get_flashed_messages(with_categories=true) %}
-    {% for category, message in messages %}
-      <div class="flash-bar {{ category }}">{{ message }}</div>
-    {% endfor %}
-  {% endwith %}
-
-  <!-- Topbar -->
-  <header class="topbar">
-    <div class="topbar-brand">
-      <img src="{{ url_for('static', filename='solturi.svg') }}" alt="Solturi" class="topbar-logo"/>
-      <span>/ mail archive</span>
-    </div>
-    <nav class="topbar-nav">
-      <a class="nav-link active" href="/">Contas</a>
-      <a class="nav-link" href="/logs">Logs</a>
-    </nav>
-    <div class="topbar-actions">
-      <form method="post" action="/dovecot/reload">
-        <button class="btn btn-ghost btn-sm" type="submit" title="Executa doveadm reload no container">Reload Dovecot</button>
-      </form>
-      <form method="post" action="/logout">
-        <button class="btn btn-ghost btn-sm" type="submit">Sair</button>
-      </form>
-    </div>
-  </header>
-
-  <main class="main">
-    <div class="section-header">
-      <span class="section-title">Contas locais</span>
-      <div class="section-controls">
-        <input type="search" id="account-search" class="search-input" placeholder="Filtrar por email…" oninput="filterAccounts(this.value)" autocomplete="off"/>
-        <button class="btn btn-primary btn-sm" onclick="openModal('modal-new-account')">+ Nova conta</button>
-      </div>
-    </div>
-
-    {% if not accounts %}
-    <div class="empty-state">Nenhuma conta local criada. Clique em "Nova conta" para começar.</div>
+{% block content %}
+{% set dom = shown[0] if selected else None %}
+<div class="page-head">
+  <div>
+    {% if dom %}
+      <span class="eyebrow">Domínio</span>
+      <h1>{{ dom.name.split('.')[0] }}<em>.{{ dom.name.split('.', 1)[1] }}</em></h1>
+      <p class="lead">{{ dom.label or 'Caixas de e-mail deste domínio.' }}{% if dom.notes %} {{ dom.notes }}{% endif %}</p>
     {% else %}
-    <div class="accounts-grid">
-      {% for a in accounts %}
-      <div class="account-card {{ '' if a.enabled else 'disabled' }}"
-           onclick="openAccountModal({{ a.id }})">
-        <div class="account-card-email">{{ a.email }}</div>
-        <div class="account-card-meta">
-          <div class="meta-row"><span>Armazenamento</span><strong>{{ a.maildir_size }}</strong></div>
-          <div class="meta-row"><span>Ultimo sync</span><strong>{{ a.last_sync or '-' }}</strong></div>
-          <div class="meta-row"><span>Sources</span><strong>{{ a.source_count }}</strong></div>
-          <div class="meta-row">
-            <span>Status</span>
-            <span class="badge {{ 'badge-ok' if a.enabled else 'badge-off' }}">{{ 'ativo' if a.enabled else 'inativo' }}</span>
-          </div>
-        </div>
-      </div>
-      {% endfor %}
-    </div>
+      <span class="eyebrow">Central de e-mail</span>
+      <h1>Visão <em>geral</em></h1>
+      <p class="lead">Todas as caixas, separadas por domínio. Abra a caixa direto daqui ou entre no webmail já logado.</p>
     {% endif %}
-  </main>
+  </div>
+  <div class="head-actions">
+    <label class="search">{{ icon('search') }}<input type="search" id="account-search" placeholder="Buscar caixa" oninput="filterAccounts(this.value)" autocomplete="off"/></label>
+    <button class="btn btn-primary" type="button" onclick='openNewAccount({{ (selected or '')|tojson }})'>{{ icon('plus') }} Nova caixa</button>
+  </div>
 </div>
 
-<!-- ══════════════════════════════════ MODAL: Nova conta ══ -->
+{% if not selected %}
+<div class="stats">
+  <div class="stat feature"><div class="k">Armazenamento</div><div class="v">{{ totals.size_bytes|bytes_fmt }}</div></div>
+  <div class="stat"><div class="k">Domínios</div><div class="v">{{ totals.domains }}</div></div>
+  <div class="stat"><div class="k">Caixas</div><div class="v">{{ totals.accounts }}<small>{{ totals.active }} ativas</small></div></div>
+  <div class="stat"><div class="k">Sincronizações</div><div class="v">{{ totals.sources }}<small>origens IMAP</small></div></div>
+</div>
+{% endif %}
+
+{% if not shown %}
+<div class="empty">
+  <h3>Nenhum domínio ainda</h3>
+  <p>Cadastre o primeiro domínio para começar a criar caixas.</p>
+  <a class="btn btn-primary" href="/dominios#novo">{{ icon('plus') }} Cadastrar domínio</a>
+</div>
+{% endif %}
+
+{% for d in shown %}
+<section class="domain-section" data-domain="{{ d.name }}">
+  <div class="domain-card">
+    <div class="domain-head">
+      <span class="domain-badge">{{ d.name[:1]|upper }}</span>
+      <div class="domain-title">
+        <h2>{% if selected %}{{ d.name }}{% else %}<a href="{{ url_for('domain_page', name=d.name) }}">{{ d.name }}</a>{% endif %}</h2>
+        <p>{{ d.label or ('Domínio não cadastrado: cadastre em Domínios' if not d.id else 'Sem descrição') }}</p>
+      </div>
+      <div class="domain-meta">
+        <div class="meta-item"><b>{{ d.count }}</b>caixas</div>
+        <div class="meta-item"><b>{{ d.active }}</b>ativas</div>
+        <div class="meta-item"><b>{{ d.size_bytes|bytes_fmt }}{{ '+' if d.size_partial }}</b>em disco</div>
+        <button class="btn btn-ghost btn-sm" type="button" onclick='openNewAccount({{ d.name|tojson }})'>{{ icon('plus') }} Caixa</button>
+      </div>
+    </div>
+    <table class="acc-table">
+      <thead><tr><th>Caixa</th><th>Tamanho</th><th>Último sync</th><th>Status</th><th style="text-align:right">Ações</th></tr></thead>
+      <tbody>
+        {% for a in d.accounts %}
+        <tr class="acc-row {{ '' if a.enabled else 'off' }}" data-email="{{ a.email }}">
+          <td>
+            <div class="acc-id">
+              <span class="acc-avatar">{{ a.local_part[:1] }}</span>
+              <div class="acc-mail"><b>{{ a.local_part }}</b><span>@{{ a.domain }}</span>
+                <small>{{ a.source_count }} origem{{ 's' if a.source_count != 1 }} de sync · criada {{ a.created_at_fmt or '—' }}</small></div>
+            </div>
+          </td>
+          <td class="num" data-label="Tamanho">{{ a.maildir_size }}</td>
+          <td class="num" data-label="Último sync">{{ a.last_sync or '—' }}</td>
+          <td data-label="Status"><span class="badge {{ 'badge-ok' if a.enabled else 'badge-off' }}">{{ 'ativa' if a.enabled else 'inativa' }}</span></td>
+          <td class="td-actions">
+            {% if a.enabled %}
+            <a class="btn btn-accent btn-sm" href="{{ url_for('mailbox', account_id=a.id) }}" title="Ler a caixa aqui no painel">{{ icon('inbox') }} Caixa</a>
+            <form method="post" action="/accounts/{{ a.id }}/webmail-login" target="_blank" rel="noopener">
+              <button class="btn btn-ghost btn-sm" type="submit" title="Abrir o Roundcube já logado">{{ icon('external') }} Webmail</button>
+            </form>
+            {% endif %}
+            <button class="btn btn-quiet btn-icon" type="button" onclick="openAccountModal({{ a.id }})" title="Gerenciar">{{ icon('settings') }}</button>
+          </td>
+        </tr>
+        {% else %}
+        <tr class="empty-row"><td colspan="5">Nenhuma caixa neste domínio. <a href="#" onclick='openNewAccount({{ d.name|tojson }});return false' style="color:var(--accent);font-weight:700">Criar a primeira</a></td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endfor %}
+<div class="empty" id="no-search-result" hidden><h3>Nada encontrado</h3><p>Nenhuma caixa com esse nome.</p></div>
+{% endblock %}
+
+{% block modals %}
+<!-- Nova caixa -->
 <div class="modal-overlay" id="modal-new-account">
   <div class="modal">
-    <div class="modal-header">
-      <span class="modal-title">Nova conta local</span>
-      <button class="modal-close" onclick="closeModal('modal-new-account')">&times;</button>
-    </div>
+    <div class="modal-header"><span class="modal-title">Nova caixa</span><button class="modal-close" type="button" onclick="closeModal('modal-new-account')">&times;</button></div>
     <form method="post" action="/accounts">
       <div class="modal-body">
+        {% set registered = domains|selectattr('id')|list %}
+        {% if registered %}
         <div class="field">
-          <label class="field-label">Endereço de email</label>
-          <input name="email" type="email" placeholder="usuario@archive.local" required autofocus/>
+          <label class="field-label">Endereço</label>
+          <div class="input-group">
+            <input name="local_part" id="na-local" type="text" placeholder="nome" pattern="[A-Za-z0-9][A-Za-z0-9._+\-]*" required autocomplete="off"/>
+            <span class="addon">@</span>
+            <select name="domain" id="na-domain">
+              {% for d in registered %}<option value="{{ d.name }}">{{ d.name }}</option>{% endfor %}
+            </select>
+          </div>
+          <span class="field-hint">Letras minúsculas, números, ponto, hífen ou sublinhado.</span>
         </div>
-        <p style="margin-top:12px;font-size:12px;color:var(--muted)">
-          A senha será gerada automaticamente e exibida apenas uma vez.
-        </p>
+        <p class="note">A senha é gerada automaticamente e aparece <b>uma única vez</b> depois de criar. Anote antes de sair da página.</p>
+        {% else %}
+        <p class="note">Cadastre um domínio antes de criar caixas.</p>
+        {% endif %}
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-ghost" onclick="closeModal('modal-new-account')">Cancelar</button>
-        <button type="submit" class="btn btn-primary">Criar conta</button>
+        {% if registered %}<button type="submit" class="btn btn-primary">Criar caixa</button>{% else %}<a class="btn btn-primary" href="/dominios#novo">Cadastrar domínio</a>{% endif %}
       </div>
     </form>
   </div>
 </div>
 
-<!-- ══════════════════════════════════ MODAL: Conta ══ -->
+<!-- Gerenciar caixa -->
 <div class="modal-overlay" id="modal-account">
   <div class="modal modal-lg">
-    <div class="modal-header">
-      <span class="modal-title" id="modal-account-title">Conta</span>
-      <button class="modal-close" onclick="closeModal('modal-account')">&times;</button>
-    </div>
+    <div class="modal-header"><span class="modal-title" id="modal-account-title">Caixa</span><button class="modal-close" type="button" onclick="closeModal('modal-account')">&times;</button></div>
     <div class="modal-body">
-
       <div class="tab-bar">
-        <button class="tab-btn active" onclick="switchTab(this,'tab-info')">Informações</button>
-        <button class="tab-btn" onclick="switchTab(this,'tab-password')">Senha</button>
-        <button class="tab-btn" onclick="switchTab(this,'tab-sources')">Sources</button>
-        <button class="tab-btn" onclick="switchTab(this,'tab-danger')">Ações</button>
+        <button class="tab-btn active" type="button" onclick="switchTab(this,'tab-info')">Resumo</button>
+        <button class="tab-btn" type="button" onclick="switchTab(this,'tab-password')">Senha</button>
+        <button class="tab-btn" type="button" onclick="switchTab(this,'tab-sources')">Sincronização</button>
+        <button class="tab-btn" type="button" onclick="switchTab(this,'tab-danger')">Ações</button>
       </div>
 
-      <!-- Tab: Info -->
       <div class="tab-pane active" id="tab-info">
         <div class="form-grid">
-          <div class="field">
-            <label class="field-label">Email</label>
-            <input id="ai-email" type="text" readonly style="opacity:.6"/>
-          </div>
-          <div class="field">
-            <label class="field-label">Status</label>
-            <input id="ai-status" type="text" readonly style="opacity:.6"/>
-          </div>
-          <div class="field">
-            <label class="field-label">Armazenamento</label>
-            <input id="ai-size" type="text" readonly style="opacity:.6"/>
-          </div>
-          <div class="field">
-            <label class="field-label">Último sync</label>
-            <input id="ai-sync" type="text" readonly style="opacity:.6"/>
-          </div>
-          <div class="field span2">
-            <label class="field-label">Criado em</label>
-            <input id="ai-created" type="text" readonly style="opacity:.6"/>
+          <div class="field"><label class="field-label">Endereço</label><input id="ai-email" type="text" readonly/></div>
+          <div class="field"><label class="field-label">Status</label><input id="ai-status" type="text" readonly/></div>
+          <div class="field"><label class="field-label">Tamanho</label><input id="ai-size" type="text" readonly/></div>
+          <div class="field"><label class="field-label">Último sync</label><input id="ai-sync" type="text" readonly/></div>
+        </div>
+        <div class="panel-row">
+          <div><p class="sub-title">Acessar a caixa</p><p class="note">Leitura aqui no painel (não marca nada como lido) ou Roundcube já logado.</p></div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <a id="btn-mailbox" class="btn btn-accent btn-sm" href="#">{{ icon('inbox') }} Caixa</a>
+            <form id="form-webmail-login" method="post" target="_blank" rel="noopener"><button id="btn-webmail-login" type="submit" class="btn btn-ghost btn-sm">{{ icon('external') }} Webmail</button></form>
           </div>
         </div>
-        <hr class="modal-sep"/>
-        <p style="font-size:12px;color:var(--muted)">Validar login no Dovecot:</p>
-        <form id="form-validate" method="post" style="margin-top:10px">
-          <div style="display:flex;gap:8px">
-            <input name="validate_password" type="password" placeholder="Informe a senha para validar" style="flex:1"/>
-            <button type="submit" class="btn btn-ghost btn-sm">Validar</button>
+        <div>
+          <p class="sub-title">Configurar num programa de e-mail</p>
+          <div class="client-box">
+            <div><span>Servidor</span><code>{{ public_imap.host }}</code></div>
+            <div><span>IMAP (SSL)</span><code>{{ public_imap.imap }}</code></div>
+            <div><span>SMTP (SSL)</span><code>{{ public_imap.smtp }}</code></div>
           </div>
+          <p class="note" style="margin-top:8px">Usuário é o endereço completo. O mesmo servidor atende todos os domínios.</p>
+        </div>
+        <form id="form-validate" method="post">
+          <p class="sub-title">Testar senha no Dovecot</p>
+          <div style="display:flex;gap:8px"><input name="validate_password" type="password" placeholder="Senha para testar"/><button type="submit" class="btn btn-ghost btn-sm">Testar</button></div>
         </form>
       </div>
 
-      <!-- Tab: Senha -->
       <div class="tab-pane" id="tab-password">
-        <div style="display:flex;flex-direction:column;gap:16px">
-          <div>
-            <p class="divider-label">Resetar senha automaticamente</p>
-            <p style="font-size:12px;color:var(--muted);margin-bottom:10px">Gera uma senha aleatória forte. A senha atual deixa de funcionar imediatamente.</p>
-            <form id="form-reset-pwd" method="post">
-              <button type="submit" class="btn btn-warn btn-sm">Gerar nova senha</button>
-            </form>
-          </div>
-          <hr class="modal-sep"/>
-          <div>
-            <p class="divider-label">Definir senha manualmente</p>
-            <form id="form-set-pwd" method="post">
-              <div class="form-grid">
-                <div class="field span2">
-                  <label class="field-label">Nova senha (mínimo 12 caracteres)</label>
-                  <input name="new_password" type="password" placeholder="Nova senha" required minlength="12"/>
-                </div>
-              </div>
-              <div style="margin-top:12px">
-                <button type="submit" class="btn btn-primary btn-sm">Salvar senha</button>
-              </div>
-            </form>
-          </div>
+        <div class="panel-row">
+          <div><p class="sub-title">Gerar nova senha</p><p class="note">Cria uma senha forte aleatória. A atual para de funcionar na hora.</p></div>
+          <form id="form-reset-pwd" method="post" onsubmit="return confirm('Gerar nova senha? A atual deixa de funcionar.')"><button type="submit" class="btn btn-warn btn-sm">Gerar senha</button></form>
         </div>
+        <form id="form-set-pwd" method="post" class="field">
+          <p class="sub-title">Definir senha manualmente</p>
+          <div style="display:flex;gap:8px"><input name="new_password" type="password" placeholder="Mínimo 12 caracteres" required minlength="12" autocomplete="new-password"/><button type="submit" class="btn btn-primary btn-sm">Salvar</button></div>
+        </form>
       </div>
 
-      <!-- Tab: Sources -->
       <div class="tab-pane" id="tab-sources">
+        <p class="note">Origens IMAP de onde esta caixa copia e-mails periodicamente (imapsync).</p>
         <div id="sources-list"></div>
-        <hr class="modal-sep"/>
         <details class="add-source-details">
-          <summary class="btn btn-ghost btn-sm" style="list-style:none;cursor:pointer;display:inline-flex;align-items:center;gap:6px">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-            Adicionar source
-          </summary>
-          <div style="margin-top:14px">
-            <form id="form-new-source" method="post" action="/sources">
-              <input type="hidden" id="ns-account-id" name="local_account_id"/>
-              <div class="form-grid">
-                <div class="field">
-                  <label class="field-label">Nome da source</label>
-                  <input name="source_name" placeholder="hostgator-principal" required/>
-                </div>
-                <div class="field">
-                  <label class="field-label">Host IMAP origem</label>
-                  <input name="host1" placeholder="mail.servidor.com.br" required/>
-                </div>
-                <div class="field">
-                  <label class="field-label">Porta</label>
-                  <input name="port1" type="number" value="993" required/>
-                </div>
-                <div class="field">
-                  <label class="field-label">Segurança</label>
-                  <select name="security1">
-                    <option value="ssl" selected>SSL</option>
-                    <option value="tls">TLS</option>
-                    <option value="none">Nenhuma</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label class="field-label">Usuário origem</label>
-                  <input name="user1" placeholder="usuario@dominio.com" required/>
-                </div>
-                <div class="field">
-                  <label class="field-label">Senha origem</label>
-                  <input name="password1" type="password" placeholder="Senha" required/>
-                </div>
-                <div class="field span2">
-                  <label class="field-label">Include folders (vírgula ou linha)</label>
-                  <input name="include_folders" placeholder="INBOX, Sent"/>
-                </div>
-                <div class="field span2">
-                  <label class="field-label">Exclude regex</label>
-                  <input name="exclude_folders" placeholder="Spam|Trash"/>
-                </div>
-                <div class="field span2">
-                  <label class="field-label">Parâmetros extras</label>
-                  <input name="extra_args" placeholder="--maxsize 5000000"/>
-                </div>
-                <div class="field span2">
-                  <label class="checkbox-row">
-                    <input type="checkbox" name="schedule_enabled"/> Habilitar agendamento
-                  </label>
-                </div>
-                <div class="field">
-                  <label class="field-label">Tipo de agendamento</label>
-                  <select name="schedule_mode">
-                    <option value="interval" selected>Intervalo (minutos)</option>
-                    <option value="cron">Cron</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label class="field-label">Valor</label>
-                  <input name="schedule_value" value="360" placeholder="360 ou 0 */6 * * *" required/>
-                </div>
-              </div>
-              <div style="margin-top:14px">
-                <button type="submit" class="btn btn-primary btn-sm">Salvar source</button>
-              </div>
-            </form>
-          </div>
+          <summary class="btn btn-ghost btn-sm">{{ icon('plus') }} Adicionar origem</summary>
+          <form id="form-new-source" method="post" action="/sources" style="margin-top:14px">
+            <input type="hidden" id="ns-account-id" name="local_account_id"/>
+            <div class="form-grid">
+              <div class="field"><label class="field-label">Nome</label><input name="source_name" placeholder="provedor-antigo" required/></div>
+              <div class="field"><label class="field-label">Servidor IMAP de origem</label><input name="host1" placeholder="mail.servidor.com.br" required/></div>
+              <div class="field"><label class="field-label">Porta</label><input name="port1" type="number" value="993" required/></div>
+              <div class="field"><label class="field-label">Segurança</label><select name="security1"><option value="ssl" selected>SSL</option><option value="tls">TLS</option><option value="none">Nenhuma</option></select></div>
+              <div class="field"><label class="field-label">Usuário</label><input name="user1" placeholder="usuario@dominio.com" required/></div>
+              <div class="field"><label class="field-label">Senha</label><input name="password1" type="password" required/></div>
+              <div class="field span2"><label class="field-label">Só estas pastas (vírgula ou linha)</label><input name="include_folders" placeholder="INBOX, Sent"/></div>
+              <div class="field span2"><label class="field-label">Excluir pastas (regex)</label><input name="exclude_folders" placeholder="Spam|Trash"/></div>
+              <div class="field span2"><label class="field-label">Parâmetros extras do imapsync</label><input name="extra_args" placeholder="--maxsize 5000000"/></div>
+              <div class="field span2"><label class="checkbox-row"><input type="checkbox" name="schedule_enabled"/> Agendar automaticamente</label></div>
+              <div class="field"><label class="field-label">Tipo</label><select name="schedule_mode"><option value="interval" selected>Intervalo (minutos)</option><option value="cron">Cron</option></select></div>
+              <div class="field"><label class="field-label">Valor</label><input name="schedule_value" value="360" placeholder="360 ou 0 */6 * * *" required/></div>
+            </div>
+            <div style="margin-top:14px"><button type="submit" class="btn btn-primary btn-sm">Salvar origem</button></div>
+          </form>
         </details>
       </div>
 
-      <!-- Tab: Ações -->
       <div class="tab-pane" id="tab-danger">
-        <div style="display:flex;flex-direction:column;gap:14px">
-          <div style="background:var(--surface2);border-radius:var(--radius);padding:14px">
-            <p style="font-size:13px;font-weight:500;margin-bottom:6px;color:var(--text)">Desativar / Ativar conta</p>
-            <p style="font-size:12px;color:var(--muted);margin-bottom:10px">Bloqueia ou libera o login no Dovecot. O Maildir e os dados ficam preservados.</p>
-            <form id="form-toggle" method="post">
-              <button type="submit" id="btn-toggle" class="btn btn-warn btn-sm">Desativar</button>
-            </form>
-          </div>
-          <div style="background:rgba(192,57,43,.08);border:1px solid rgba(192,57,43,.2);border-radius:var(--radius);padding:14px">
-            <p style="font-size:13px;font-weight:500;margin-bottom:6px;color:#e74c3c">Remover conta do painel</p>
-            <p style="font-size:12px;color:var(--muted);margin-bottom:10px">Remove o acesso e as sources do banco. O Maildir no servidor não é apagado.</p>
-            <form id="form-delete" method="post" onsubmit="return confirm('Remover conta do painel? O Maildir será preservado.')">
-              <button type="submit" class="btn btn-danger btn-sm">Remover do painel</button>
-            </form>
-          </div>
+        <div class="panel-row">
+          <div><p class="sub-title">Ativar ou desativar</p><p class="note">Bloqueia ou libera o login. Os e-mails ficam guardados.</p></div>
+          <form id="form-toggle" method="post"><button type="submit" id="btn-toggle" class="btn btn-warn btn-sm">Desativar</button></form>
+        </div>
+        <div class="danger-zone">
+          <p class="sub-title" style="color:var(--bad)">Remover do painel</p>
+          <p class="note" style="margin-bottom:10px">Remove o acesso e as origens de sync. A pasta de e-mails no servidor <b>não</b> é apagada.</p>
+          <form id="form-delete" method="post" onsubmit="return confirm('Remover a caixa do painel? Os e-mails no servidor serão preservados.')"><button type="submit" class="btn btn-danger btn-sm">Remover do painel</button></form>
         </div>
       </div>
-
-    </div><!-- /modal-body -->
+    </div>
   </div>
 </div>
 
-<!-- ══════════════════════════════════ MODAL: Editar source ══ -->
+<!-- Editar origem -->
 <div class="modal-overlay" id="modal-edit-source">
   <div class="modal modal-lg">
-    <div class="modal-header">
-      <span class="modal-title" id="modal-source-title">Editar source</span>
-      <button class="modal-close" onclick="closeModal('modal-edit-source')">&times;</button>
-    </div>
+    <div class="modal-header"><span class="modal-title" id="modal-source-title">Editar origem</span><button class="modal-close" type="button" onclick="closeModal('modal-edit-source')">&times;</button></div>
     <form id="form-edit-source" method="post">
       <div class="modal-body">
         <div class="form-grid">
-          <div class="field">
-            <label class="field-label">Nome da source</label>
-            <input id="es-name" name="source_name" required/>
-          </div>
-          <div class="field">
-            <label class="field-label">Host IMAP origem</label>
-            <input id="es-host" name="host1" required/>
-          </div>
-          <div class="field">
-            <label class="field-label">Porta</label>
-            <input id="es-port" name="port1" type="number" required/>
-          </div>
-          <div class="field">
-            <label class="field-label">Segurança</label>
-            <select id="es-sec" name="security1">
-              <option value="ssl">SSL</option>
-              <option value="tls">TLS</option>
-              <option value="none">Nenhuma</option>
-            </select>
-          </div>
-          <div class="field">
-            <label class="field-label">Usuário origem</label>
-            <input id="es-user" name="user1" required/>
-          </div>
-          <div class="field">
-            <label class="field-label">Nova senha (vazio = manter)</label>
-            <input id="es-pass" name="password1" type="password" placeholder="Preencha só se quiser trocar"/>
-          </div>
-          <div class="field span2">
-            <label class="field-label">Include folders</label>
-            <input id="es-inc" name="include_folders" placeholder="INBOX, Sent"/>
-          </div>
-          <div class="field span2">
-            <label class="field-label">Exclude regex</label>
-            <input id="es-exc" name="exclude_folders" placeholder="Spam|Trash"/>
-          </div>
-          <div class="field span2">
-            <label class="field-label">Parâmetros extras</label>
-            <input id="es-extra" name="extra_args" placeholder="--maxsize 5000000"/>
-          </div>
-          <div class="field span2">
-            <label class="checkbox-row">
-              <input id="es-sched" type="checkbox" name="schedule_enabled"/> Habilitar agendamento
-            </label>
-          </div>
-          <div class="field">
-            <label class="field-label">Tipo</label>
-            <select id="es-smode" name="schedule_mode">
-              <option value="interval">Intervalo (minutos)</option>
-              <option value="cron">Cron</option>
-            </select>
-          </div>
-          <div class="field">
-            <label class="field-label">Valor</label>
-            <input id="es-sval" name="schedule_value" required/>
-          </div>
+          <div class="field"><label class="field-label">Nome</label><input id="es-name" name="source_name" required/></div>
+          <div class="field"><label class="field-label">Servidor IMAP de origem</label><input id="es-host" name="host1" required/></div>
+          <div class="field"><label class="field-label">Porta</label><input id="es-port" name="port1" type="number" required/></div>
+          <div class="field"><label class="field-label">Segurança</label><select id="es-sec" name="security1"><option value="ssl">SSL</option><option value="tls">TLS</option><option value="none">Nenhuma</option></select></div>
+          <div class="field"><label class="field-label">Usuário</label><input id="es-user" name="user1" required/></div>
+          <div class="field"><label class="field-label">Nova senha (vazio mantém)</label><input id="es-pass" name="password1" type="password"/></div>
+          <div class="field span2"><label class="field-label">Só estas pastas</label><input id="es-inc" name="include_folders"/></div>
+          <div class="field span2"><label class="field-label">Excluir pastas (regex)</label><input id="es-exc" name="exclude_folders"/></div>
+          <div class="field span2"><label class="field-label">Parâmetros extras</label><input id="es-extra" name="extra_args"/></div>
+          <div class="field span2"><label class="checkbox-row"><input id="es-sched" type="checkbox" name="schedule_enabled"/> Agendar automaticamente</label></div>
+          <div class="field"><label class="field-label">Tipo</label><select id="es-smode" name="schedule_mode"><option value="interval">Intervalo (minutos)</option><option value="cron">Cron</option></select></div>
+          <div class="field"><label class="field-label">Valor</label><input id="es-sval" name="schedule_value" required/></div>
         </div>
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-ghost" onclick="closeModal('modal-edit-source')">Cancelar</button>
-        <button type="submit" class="btn btn-primary">Salvar alterações</button>
+        <button type="submit" class="btn btn-primary">Salvar</button>
       </div>
     </form>
   </div>
 </div>
+{% endblock %}
 
-<!-- ══════════════════════════════════ DATA ══ -->
+{% block scripts %}
 <script>
-// All data injected safely via JSON — never inside onclick attributes
-const ACCOUNTS    = {{ accounts|tojson }};
-const SOURCES     = {{ sources|tojson }};
-const RUNNING_IDS = {{ running_source_ids|tojson }};
-</script>
+const ACCOUNTS = {{ accounts|tojson }};
+const SOURCES  = {{ sources|tojson }};
 
-<!-- ══════════════════════════════════ JS ══ -->
-<script>
-function openModal(id) {
-  document.getElementById(id).classList.add('open');
-  document.body.style.overflow = 'hidden';
+function openNewAccount(domain){
+  const sel=document.getElementById('na-domain');
+  if(sel && domain){ sel.value=domain; }
+  openModal('modal-new-account');
+  setTimeout(()=>{const i=document.getElementById('na-local'); if(i) i.focus();},50);
 }
-function closeModal(id) {
-  document.getElementById(id).classList.remove('open');
-  document.body.style.overflow = '';
+function switchTab(btn,paneId){
+  const modal=btn.closest('.modal');
+  modal.querySelectorAll('.tab-btn').forEach(b=>b.classList.remove('active'));
+  modal.querySelectorAll('.tab-pane').forEach(p=>p.classList.remove('active'));
+  btn.classList.add('active'); document.getElementById(paneId).classList.add('active');
 }
-document.querySelectorAll('.modal-overlay').forEach(overlay => {
-  overlay.addEventListener('click', e => { if (e.target === overlay) closeModal(overlay.id); });
-});
-document.addEventListener('keydown', e => {
-  if (e.key === 'Escape')
-    document.querySelectorAll('.modal-overlay.open').forEach(o => closeModal(o.id));
-});
-
-function switchTab(btn, paneId) {
-  const modal = btn.closest('.modal');
-  modal.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-  modal.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
-  btn.classList.add('active');
-  document.getElementById(paneId).classList.add('active');
-}
-
-function openAccountModal(accountId) {
-  const account = ACCOUNTS.find(a => a.id === accountId);
-  if (!account) return;
-  const sources = SOURCES.filter(s => s.local_account_id === accountId);
-
-  // Reset tabs
-  document.querySelectorAll('#modal-account .tab-btn').forEach((b, i) => b.classList.toggle('active', i === 0));
-  document.querySelectorAll('#modal-account .tab-pane').forEach((p, i) => p.classList.toggle('active', i === 0));
-
-  // Info
-  document.getElementById('modal-account-title').textContent = account.email;
-  document.getElementById('ai-email').value   = account.email;
-  document.getElementById('ai-status').value  = account.enabled ? 'Ativo' : 'Inativo';
-  document.getElementById('ai-size').value    = account.maildir_size || '-';
-  document.getElementById('ai-sync').value    = account.last_sync   || '-';
-  document.getElementById('ai-created').value = account.created_at  || '-';
-  document.getElementById('form-validate').action = `/accounts/${accountId}/validate-credentials`;
-
-  // Password
-  document.getElementById('form-reset-pwd').action = `/accounts/${accountId}/reset-password`;
-  document.getElementById('form-set-pwd').action   = `/accounts/${accountId}/set-password`;
-
-  // Sources
-  document.getElementById('ns-account-id').value = accountId;
-  renderSources(sources);
-
-  // Actions
-  document.getElementById('form-toggle').action = `/accounts/${accountId}/toggle`;
-  document.getElementById('btn-toggle').textContent = account.enabled ? 'Desativar conta' : 'Ativar conta';
-  document.getElementById('form-delete').action = `/accounts/${accountId}/delete`;
-
+function openAccountModal(id){
+  const a=ACCOUNTS.find(x=>x.id===id); if(!a) return;
+  document.querySelectorAll('#modal-account .tab-btn').forEach((b,i)=>b.classList.toggle('active',i===0));
+  document.querySelectorAll('#modal-account .tab-pane').forEach((p,i)=>p.classList.toggle('active',i===0));
+  document.getElementById('modal-account-title').textContent=a.email;
+  document.getElementById('ai-email').value=a.email;
+  document.getElementById('ai-status').value=a.enabled?'Ativa':'Inativa';
+  document.getElementById('ai-size').value=a.maildir_size||'—';
+  document.getElementById('ai-sync').value=a.last_sync||'—';
+  document.getElementById('form-validate').action=`/accounts/${id}/validate-credentials`;
+  document.getElementById('form-webmail-login').action=`/accounts/${id}/webmail-login`;
+  document.getElementById('btn-webmail-login').disabled=!a.enabled;
+  const mb=document.getElementById('btn-mailbox'); mb.href=`/contas/${id}/caixa`; mb.hidden=!a.enabled;
+  document.getElementById('form-reset-pwd').action=`/accounts/${id}/reset-password`;
+  document.getElementById('form-set-pwd').action=`/accounts/${id}/set-password`;
+  document.getElementById('ns-account-id').value=id;
+  renderSources(SOURCES.filter(s=>s.local_account_id===id));
+  document.getElementById('form-toggle').action=`/accounts/${id}/toggle`;
+  document.getElementById('btn-toggle').textContent=a.enabled?'Desativar':'Ativar';
+  document.getElementById('form-delete').action=`/accounts/${id}/delete`;
   openModal('modal-account');
 }
-
-function renderSources(sources) {
-  const container = document.getElementById('sources-list');
-  if (!sources || sources.length === 0) {
-    container.innerHTML = '<p style="font-size:12px;color:var(--muted);margin-bottom:12px">Nenhuma source cadastrada.</p>';
-    return;
-  }
-  container.innerHTML = sources.map(s => {
-    const statusClass = s.last_status === 'success' ? 'badge-success'
-                      : s.last_status === 'running'  ? 'badge-running'
-                      : s.last_status               ? 'badge-fail'
-                      :                               'badge-neutral';
-    const statusLabel = s.last_status || 'sem execução';
-    const schedInfo = s.schedule_enabled
-      ? `agendado (${escHtml(s.schedule_mode)}: ${escHtml(String(s.schedule_value))})${s.next_run ? ' &mdash; próximo: ' + escHtml(s.next_run) : ''}`
-      : 'sem agendamento';
-    return `
-    <div class="source-row">
-      <div class="source-info">
-        <strong>${escHtml(s.source_name)}</strong>
-        <span>${escHtml(s.user1)} @ ${escHtml(s.host1)}:${s.port1}</span>
-        <span>${schedInfo} &mdash; último sync: ${s.last_sync_at || '-'}</span>
-      </div>
-      <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
-        <span class="badge ${statusClass}">${escHtml(statusLabel)}</span>
+function renderSources(list){
+  const c=document.getElementById('sources-list');
+  if(!list.length){c.innerHTML='<p class="note">Nenhuma origem cadastrada.</p>';return;}
+  c.innerHTML=list.map(s=>{
+    const cls=s.last_status==='success'?'badge-success':s.last_status==='running'?'badge-running':s.last_status?'badge-fail':'badge-neutral';
+    const lbl={success:'sucesso',running:'executando',fail:'falha'}[s.last_status]||s.last_status||'sem execução';
+    const sched=s.schedule_enabled?`agendado (${escHtml(s.schedule_mode)}: ${escHtml(String(s.schedule_value))})${s.next_run?' · próximo '+escHtml(s.next_run):''}`:'sem agendamento';
+    return `<div class="source-row">
+      <div class="source-info"><strong>${escHtml(s.source_name)}</strong>
+        <span>${escHtml(s.user1)} @ ${escHtml(s.host1)}:${escHtml(String(s.port1))}</span>
+        <span>${sched} · último sync ${escHtml(s.last_sync_at||'—')}</span></div>
+      <div style="display:grid;gap:8px;justify-items:end">
+        <span class="badge ${cls}">${escHtml(lbl)}</span>
         <div class="source-actions">
-          ${RUNNING_IDS.includes(s.id) ? `
-          <form method="post" action="/sources/${s.id}/kill" style="display:inline"
-                onsubmit="return confirm('Interromper sync em andamento?')">
-            <button class="btn btn-warn btn-sm" type="submit">⏹ Parar</button>
-          </form>` : `
-          <form method="post" action="/sources/${s.id}/import-now" style="display:inline">
-            <button class="btn btn-primary btn-sm" type="submit">Importar</button>
-          </form>`}
-          <button class="btn btn-ghost btn-sm" type="button"
-                  onclick="openEditSource(${s.id})">Editar</button>
-          <form method="post" action="/sources/${s.id}/delete"
-                onsubmit="return confirm('Excluir source?')" style="display:inline">
-            <button class="btn btn-danger btn-sm" type="submit">Excluir</button>
-          </form>
+          <form method="post" action="/sources/${s.id}/import-now"><button class="btn btn-primary btn-sm" type="submit">Sincronizar</button></form>
+          <button class="btn btn-ghost btn-sm" type="button" onclick="openEditSource(${s.id})">Editar</button>
+          <form method="post" action="/sources/${s.id}/delete" onsubmit="return confirm('Excluir esta origem?')"><button class="btn btn-danger btn-sm" type="submit">Excluir</button></form>
         </div>
-      </div>
-    </div>`;
+      </div></div>`;
   }).join('');
 }
-
-function openEditSource(sourceId) {
-  const s = SOURCES.find(x => x.id === sourceId);
-  if (!s) return;
-  document.getElementById('modal-source-title').textContent = `Editar source: ${s.source_name}`;
-  document.getElementById('form-edit-source').action = `/sources/${s.id}/update`;
-  document.getElementById('es-name').value    = s.source_name   || '';
-  document.getElementById('es-host').value    = s.host1         || '';
-  document.getElementById('es-port').value    = s.port1         || 993;
-  document.getElementById('es-sec').value     = s.security1     || 'ssl';
-  document.getElementById('es-user').value    = s.user1         || '';
-  document.getElementById('es-pass').value    = '';
-  document.getElementById('es-inc').value     = s.include_folders || '';
-  document.getElementById('es-exc').value     = s.exclude_folders || '';
-  document.getElementById('es-extra').value   = s.extra_args    || '';
-  document.getElementById('es-sched').checked = !!s.schedule_enabled;
-  document.getElementById('es-smode').value   = s.schedule_mode || 'interval';
-  document.getElementById('es-sval').value    = s.schedule_value || '360';
+function openEditSource(id){
+  const s=SOURCES.find(x=>x.id===id); if(!s) return;
+  document.getElementById('modal-source-title').textContent=`Editar origem: ${s.source_name}`;
+  document.getElementById('form-edit-source').action=`/sources/${s.id}/update`;
+  const set=(k,v)=>document.getElementById(k).value=v;
+  set('es-name',s.source_name||''); set('es-host',s.host1||''); set('es-port',s.port1||993); set('es-sec',s.security1||'ssl');
+  set('es-user',s.user1||''); set('es-pass',''); set('es-inc',s.include_folders||''); set('es-exc',s.exclude_folders||'');
+  set('es-extra',s.extra_args||''); document.getElementById('es-sched').checked=!!s.schedule_enabled;
+  set('es-smode',s.schedule_mode||'interval'); set('es-sval',s.schedule_value||'360');
   openModal('modal-edit-source');
 }
-
-function escHtml(str) {
-  return String(str ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-}
-
-function filterAccounts(query) {
-  const q = query.trim().toLowerCase();
-  document.querySelectorAll('.account-card').forEach(card => {
-    const email = card.querySelector('.account-card-email').textContent.toLowerCase();
-    card.style.display = (!q || email.includes(q)) ? '' : 'none';
+function filterAccounts(q){
+  q=q.trim().toLowerCase(); let any=false;
+  document.querySelectorAll('.domain-section').forEach(sec=>{
+    let vis=0;
+    sec.querySelectorAll('.acc-row').forEach(r=>{const show=!q||r.dataset.email.includes(q); r.hidden=!show; if(show) vis++;});
+    const emptyRow=sec.querySelector('.empty-row');
+    sec.hidden=!!q && vis===0; if(emptyRow) emptyRow.hidden=!!q;
+    if(!sec.hidden) any=true;
   });
-  // show/hide empty state
-  const grid = document.querySelector('.accounts-grid');
-  if (grid) {
-    const anyVisible = [...grid.querySelectorAll('.account-card')].some(c => c.style.display !== 'none');
-    let noResult = document.getElementById('no-search-result');
-    if (!anyVisible) {
-      if (!noResult) {
-        noResult = document.createElement('div');
-        noResult.id = 'no-search-result';
-        noResult.className = 'empty-state';
-        noResult.textContent = 'Nenhuma conta encontrada.';
-        grid.parentNode.insertBefore(noResult, grid.nextSibling);
-      }
-    } else if (noResult) {
-      noResult.remove();
-    }
-  }
+  document.getElementById('no-search-result').hidden=any||!q;
 }
 </script>
-</body>
-</html>
+{% endblock %}

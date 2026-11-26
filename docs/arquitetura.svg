@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" width="960" height="560" font-family="Inter, Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#8fa0b8"/>
+    </marker>
+    <marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#c7ff58"/>
+    </marker>
+    <marker id="c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#6be7e5"/>
+    </marker>
+    <style>
+      .box{fill:#0f1d33;stroke:#2a3d5c;stroke-width:1.5}
+      .home{fill:#0b1729;stroke:#c7ff58;stroke-width:1.5;stroke-dasharray:6 5}
+      .cloud{fill:#0b1729;stroke:#6be7e5;stroke-width:1.5;stroke-dasharray:6 5}
+      .t{fill:#f4f4ef;font-size:15px;font-weight:700}
+      .s{fill:#9fb0c8;font-size:12px}
+      .h{font-size:12px;font-weight:800;letter-spacing:2px}
+      .l{fill:none;stroke:#8fa0b8;stroke-width:1.6}
+      .lg{fill:none;stroke:#c7ff58;stroke-width:1.8}
+      .lc{fill:none;stroke:#6be7e5;stroke-width:1.8}
+      .tag{font-size:11px;font-weight:700}
+    </style>
+  </defs>
+  <rect width="960" height="560" rx="22" fill="#07111f"/>
+
+  <!-- Internet / nuvem -->
+  <rect class="cloud" x="24" y="24" width="300" height="512" rx="18"/>
+  <text class="h" x="44" y="54" fill="#6be7e5">INTERNET</text>
+
+  <rect class="box" x="44" y="76" width="260" height="62" rx="12"/>
+  <text class="t" x="60" y="102">Remetentes (Gmail, Outlook…)</text>
+  <text class="s" x="60" y="122">mandam para voce@seudominio.com</text>
+
+  <rect class="box" x="44" y="176" width="260" height="78" rx="12"/>
+  <text class="t" x="60" y="202">Cloudflare Email Routing</text>
+  <text class="s" x="60" y="222">MX do domínio · catch-all</text>
+  <text class="s" x="60" y="240">→ Email Worker (HTTPS)</text>
+
+  <rect class="box" x="44" y="292" width="260" height="62" rx="12"/>
+  <text class="t" x="60" y="318">Relay SMTP (Resend, SES…)</text>
+  <text class="s" x="60" y="338">entrega para fora com SPF + DKIM</text>
+
+  <rect class="box" x="44" y="392" width="260" height="62" rx="12"/>
+  <text class="t" x="60" y="418">Provedor antigo (IMAP)</text>
+  <text class="s" x="60" y="438">HostGator, Locaweb, Gmail…</text>
+
+  <rect class="box" x="44" y="468" width="260" height="52" rx="12"/>
+  <text class="t" x="60" y="490">Celular · Outlook · Thunderbird</text>
+  <text class="s" x="60" y="508">IMAP 9993 · SMTP 9465 (TLS)</text>
+
+  <!-- Casa -->
+  <rect class="home" x="380" y="24" width="556" height="512" rx="18"/>
+  <text class="h" x="400" y="54" fill="#c7ff58">SEU SERVIDOR (docker compose)</text>
+
+  <rect class="box" x="400" y="76" width="160" height="62" rx="12"/>
+  <text class="t" x="416" y="102">cloudflared</text>
+  <text class="s" x="416" y="122">túnel, sem portas HTTP</text>
+
+  <rect class="box" x="400" y="176" width="160" height="62" rx="12"/>
+  <text class="t" x="416" y="202">inbound</text>
+  <text class="s" x="416" y="222">HTTP → LMTP</text>
+
+  <rect class="box" x="400" y="292" width="160" height="62" rx="12"/>
+  <text class="t" x="416" y="318">mailout</text>
+  <text class="s" x="416" y="338">local ↔ externo</text>
+
+  <rect class="box" x="400" y="392" width="160" height="62" rx="12"/>
+  <text class="t" x="416" y="418">imapsync</text>
+  <text class="s" x="416" y="438">cópia agendada</text>
+
+  <rect x="620" y="176" width="296" height="178" rx="14" fill="#13264a" stroke="#2164ff" stroke-width="2"/>
+  <text class="t" x="640" y="206" style="font-size:18px">Dovecot</text>
+  <text class="s" x="640" y="228">IMAP · submission · LMTP</text>
+  <rect x="640" y="248" width="256" height="86" rx="10" fill="#0b1729" stroke="#2a3d5c"/>
+  <text class="t" x="656" y="276">Maildir no seu disco</text>
+  <text class="s" x="656" y="296">mail/&lt;caixa&gt;/Maildir</text>
+  <text class="s" x="656" y="316">snapshot · backup · seu controle</text>
+
+  <rect class="box" x="620" y="76" width="140" height="62" rx="12"/>
+  <text class="t" x="636" y="102">Roundcube</text>
+  <text class="s" x="636" y="122">webmail</text>
+
+  <rect class="box" x="776" y="76" width="140" height="62" rx="12"/>
+  <text class="t" x="792" y="102">Painel</text>
+  <text class="s" x="792" y="122">caixas · domínios</text>
+
+  <rect class="box" x="620" y="420" width="296" height="62" rx="12"/>
+  <text class="t" x="636" y="446">Portas no roteador</text>
+  <text class="s" x="636" y="466">9993 (IMAPS) e 9465 (SMTP) → Dovecot</text>
+
+  <!-- Recebimento -->
+  <path class="lc" d="M174 138V176" marker-end="url(#c)"/>
+  <path class="lc" d="M304 206H340V107H400" marker-end="url(#c)"/>
+  <path class="lc" d="M480 138V176" marker-end="url(#c)"/>
+  <path class="lc" d="M560 207H620" marker-end="url(#c)"/>
+  <text class="tag" x="572" y="198" fill="#6be7e5">LMTP</text>
+
+  <!-- Envio -->
+  <path class="lg" d="M620 323H560" marker-end="url(#g)"/>
+  <path class="lg" d="M400 323H304" marker-end="url(#g)"/>
+  <text class="tag" x="316" y="314" fill="#c7ff58">externo</text>
+  <path class="lg" d="M500 292V250Q500 244 506 244H612" marker-end="url(#g)" stroke-dasharray="4 4"/>
+  <text class="tag" x="566" y="262" fill="#c7ff58">local</text>
+
+  <!-- Backup -->
+  <path class="l" d="M304 423H400" marker-end="url(#a)"/>
+  <path class="l" d="M560 423H590V340H620" marker-end="url(#a)"/>
+  <text class="tag" x="316" y="414" fill="#9fb0c8">backup</text>
+
+  <!-- Clientes -->
+  <path class="l" d="M304 494H590V451H620" marker-end="url(#a)"/>
+  <path class="l" d="M768 420V354" marker-end="url(#a)"/>
+  <path class="l" d="M690 138V176" marker-end="url(#a)"/>
+  <path class="l" d="M846 138V176" marker-end="url(#a)"/>
+
+  <!-- legenda -->
+  <circle cx="400" cy="512" r="5" fill="#6be7e5"/><text class="s" x="412" y="516">recebimento</text>
+  <circle cx="500" cy="512" r="5" fill="#c7ff58"/><text class="s" x="512" y="516">envio</text>
+  <circle cx="570" cy="512" r="5" fill="#8fa0b8"/><text class="s" x="582" y="516">backup / acesso</text>
+</svg>

@@ -39,3 +39,10 @@ venv/
 *.swp
 *.swo
 .DS_Store
+
+# Certificados, backups locais e projetos à parte
+certs/
+mcp-readonly/
+*.bak_*
+*.bak-*
+*.tgz

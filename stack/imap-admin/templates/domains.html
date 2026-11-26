@@ -1,0 +1,139 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}Domínios{% endblock %}
+
+{% block content %}
+<div class="page-head">
+  <div>
+    <span class="eyebrow">Configuração</span>
+    <h1>Domí<em>nios</em></h1>
+    <p class="lead">Cada domínio cadastrado passa a receber e enviar pelo mesmo servidor. A checagem abaixo consulta o DNS público em tempo real.</p>
+  </div>
+  <div class="head-actions">
+    <button class="btn btn-primary" type="button" onclick="openModal('modal-new-domain')">{{ icon('plus') }} Novo domínio</button>
+  </div>
+</div>
+
+{% if not domains %}
+<div class="empty"><h3>Nenhum domínio cadastrado</h3><p>Comece pelo primeiro domínio.</p></div>
+{% endif %}
+
+<div class="dom-grid">
+  {% for d in domains %}
+  <article class="card dom-card" {% if d.id %}data-dns="{{ url_for('domain_dns', domain_id=d.id) }}"{% endif %}>
+    <div class="domain-head">
+      <span class="domain-badge">{{ d.name[:1]|upper }}</span>
+      <div class="domain-title">
+        <h2><a href="{{ url_for('domain_page', name=d.name) }}">{{ d.name }}</a></h2>
+        <p>{{ d.label or 'Sem descrição' }}</p>
+      </div>
+      <div class="domain-meta">
+        <span class="badge badge-neutral js-summary">{{ 'verificando' if d.id else 'não cadastrado' }}</span>
+      </div>
+    </div>
+    <div style="display:flex;gap:22px;padding:14px 22px 0">
+      <div class="meta-item"><b>{{ d.count }}</b>caixas</div>
+      <div class="meta-item"><b>{{ d.active }}</b>ativas</div>
+      <div class="meta-item"><b>{{ d.size_bytes|bytes_fmt }}</b>em disco</div>
+    </div>
+    {% if d.id %}
+    <ul class="dns-list js-dns">
+      {% for lbl in ['Recebimento (MX)', 'SPF', 'DMARC', 'Assinatura de envio (DKIM Resend)', 'Retorno de envio (send.)'] %}
+      <li><span class="dns-ico wait">…</span><div><div class="lbl">{{ lbl }}</div><div class="det">consultando</div></div><span></span></li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    <div class="dom-foot">
+      <a class="btn btn-ghost btn-sm" href="{{ url_for('domain_page', name=d.name) }}">{{ icon('mail') }} Caixas</a>
+      {% if d.id %}
+      <button class="btn btn-quiet btn-sm" type="button" onclick='editDomain({{ d.id }}, {{ d.name|tojson }}, {{ d.label|tojson }}, {{ d.notes|tojson }})'>Editar</button>
+      <button class="btn btn-quiet btn-sm js-recheck" type="button">{{ icon('refresh') }} Checar DNS</button>
+      <span class="spacer"></span>
+      {% if d.count == 0 %}
+      <form method="post" action="{{ url_for('delete_domain', domain_id=d.id) }}" onsubmit="return confirm('Excluir o domínio {{ d.name }} do painel? O DNS não é alterado.')">
+        <button class="btn btn-danger btn-sm" type="submit">Excluir</button>
+      </form>
+      {% endif %}
+      {% endif %}
+    </div>
+  </article>
+  {% endfor %}
+</div>
+
+<section class="card card-pad" style="margin-top:26px">
+  <span class="eyebrow">Como adicionar um domínio novo</span>
+  <ol class="steps" style="margin-top:16px">
+    <li><span><b>Cloudflare:</b> com o domínio na Cloudflare, ative o <i>Email Routing</i> e aponte o <i>catch-all</i> para o Worker <code class="mono">mailin-inbound</code>. Isso cria o MX e o SPF.</span></li>
+    <li><span><b>Resend:</b> adicione o domínio e publique o DKIM (<code class="mono">resend._domainkey</code>) e os registros do subdomínio <code class="mono">send</code>.</span></li>
+    <li><span><b>DMARC:</b> crie o TXT <code class="mono">_dmarc</code> com <code class="mono">v=DMARC1; p=none</code>.</span></li>
+    <li><span><b>Aqui:</b> cadastre o domínio. A entrega local entre domínios passa a valer na hora, sem reiniciar nada.</span></li>
+    <li><span><b>Caixas:</b> crie as caixas. Os clientes usam o servidor <code class="mono">{{ public_imap.host }}</code>, IMAP {{ public_imap.imap }} e SMTP {{ public_imap.smtp }}.</span></li>
+  </ol>
+</section>
+{% endblock %}
+
+{% block modals %}
+<div class="modal-overlay" id="modal-new-domain">
+  <div class="modal">
+    <div class="modal-header"><span class="modal-title">Novo domínio</span><button class="modal-close" type="button" onclick="closeModal('modal-new-domain')">&times;</button></div>
+    <form method="post" action="{{ url_for('create_domain') }}">
+      <div class="modal-body">
+        <div class="field"><label class="field-label">Domínio</label><input name="name" type="text" placeholder="empresa.com.br" required autocomplete="off"/></div>
+        <div class="field"><label class="field-label">Descrição (opcional)</label><input name="label" type="text" placeholder="Ex.: E-mails da empresa"/></div>
+        <div class="field"><label class="field-label">Observações (opcional)</label><textarea name="notes" placeholder="Quem administra, contrato, etc."></textarea></div>
+        <p class="note">Cadastrar aqui não mexe no DNS. Siga os passos do fim da página para o domínio receber e enviar.</p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" onclick="closeModal('modal-new-domain')">Cancelar</button>
+        <button type="submit" class="btn btn-primary">Cadastrar</button>
+      </div>
+    </form>
+  </div>
+</div>
+<div class="modal-overlay" id="modal-edit-domain">
+  <div class="modal">
+    <div class="modal-header"><span class="modal-title" id="ed-title">Editar domínio</span><button class="modal-close" type="button" onclick="closeModal('modal-edit-domain')">&times;</button></div>
+    <form method="post" id="ed-form">
+      <div class="modal-body">
+        <div class="field"><label class="field-label">Descrição</label><input name="label" id="ed-label" type="text"/></div>
+        <div class="field"><label class="field-label">Observações</label><textarea name="notes" id="ed-notes"></textarea></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" onclick="closeModal('modal-edit-domain')">Cancelar</button>
+        <button type="submit" class="btn btn-primary">Salvar</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+if(location.hash==='#novo') openModal('modal-new-domain');
+function editDomain(id,name,label,notes){
+  document.getElementById('ed-title').textContent=name;
+  document.getElementById('ed-form').action=`/dominios/${id}/update`;
+  document.getElementById('ed-label').value=label||'';
+  document.getElementById('ed-notes').value=notes||'';
+  openModal('modal-edit-domain');
+}
+const ICO={ok:'✓',warn:'!',missing:'✕'};
+const SUM={ok:['badge-ok','DNS completo'],warn:['badge-warn','DNS com alertas'],missing:['badge-fail','DNS incompleto']};
+async function checkDns(card){
+  const list=card.querySelector('.js-dns'), sum=card.querySelector('.js-summary');
+  sum.className='badge badge-neutral js-summary'; sum.textContent='verificando';
+  list.querySelectorAll('.dns-ico').forEach(i=>{i.className='dns-ico wait';i.textContent='…';});
+  try{
+    const r=await fetch(card.dataset.dns,{headers:{Accept:'application/json'}});
+    const data=await r.json();
+    list.innerHTML=data.checks.map(c=>`<li><span class="dns-ico ${c.status}">${ICO[c.status]}</span>
+      <div><div class="lbl">${escHtml(c.label)}</div><div class="det">${escHtml(c.detail)}</div>${c.hint?`<div class="hint">${escHtml(c.hint)}</div>`:''}</div><span></span></li>`).join('');
+    const [cls,txt]=SUM[data.summary]; sum.className='badge '+cls+' js-summary'; sum.textContent=txt;
+  }catch(e){ sum.className='badge badge-warn js-summary'; sum.textContent='falha na consulta'; }
+}
+document.querySelectorAll('[data-dns]').forEach(card=>{
+  checkDns(card);
+  card.querySelector('.js-recheck').addEventListener('click',()=>checkDns(card));
+});
+</script>
+{% endblock %}

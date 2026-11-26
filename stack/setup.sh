@@ -140,6 +140,11 @@ if [[ -z "${FLASK_SECRET_KEY:-}" ]]; then
   info "FLASK_SECRET_KEY gerada automaticamente"
 fi
 
+if [[ -z "${INBOUND_TOKEN:-}" ]]; then
+  INBOUND_TOKEN="$(gen_secret 40)"
+  info "INBOUND_TOKEN gerado automaticamente (use o mesmo valor no Worker da Cloudflare)"
+fi
+
 if [[ -z "${ROUNDCUBE_DES_KEY:-}" ]]; then
   ROUNDCUBE_DES_KEY="$(gen_secret 24)"
   info "ROUNDCUBE_DES_KEY gerada automaticamente (24 chars)"
@@ -150,6 +155,37 @@ if [[ -z "${MAIL_BASE_ENV:-}" ]]; then
   MAIL_BASE_ENV="$MAIL_BASE"
   info "MAIL_BASE definido como: $MAIL_BASE_ENV"
 fi
+
+# ----- Modo de uso -----
+echo ""
+echo "--- Modo de uso ---"
+echo "  1) Só backup: puxa e-mails de outros provedores (imapsync) e guarda em casa"
+echo "  2) Servidor de e-mail caseiro: backup + recebe (Cloudflare) + envia (relay SMTP)"
+if [[ -z "${COMPOSE_PROFILES+x}" ]]; then
+  printf "Escolha [1]: "; read -r MODE; MODE="${MODE:-1}"
+  if [[ "$MODE" == "2" ]]; then COMPOSE_PROFILES="mailserver,tunnel"; else COMPOSE_PROFILES=""; fi
+fi
+info "COMPOSE_PROFILES=${COMPOSE_PROFILES:-<nenhum: só backup>}"
+
+echo ""
+echo "--- Endereço público dos clientes de e-mail ---"
+ask PUBLIC_IMAP_HOST "Host IMAP/SMTP (PUBLIC_IMAP_HOST), ex.: imap.seudominio.com" "imap.example.com"
+
+if [[ "${COMPOSE_PROFILES:-}" == *mailserver* ]]; then
+  echo ""
+  echo "--- Envio (relay SMTP para destinatários externos) ---"
+  echo "  Padrão: Resend (usuário 'resend', senha = API key re_...). Outros: SES, SMTP2GO, Brevo..."
+  ask RELAY_HOST "Servidor SMTP do relay (RELAY_HOST)" "smtp.resend.com"
+  ask RELAY_PORT "Porta (RELAY_PORT; 465=TLS, 587=STARTTLS)" "465"
+  ask RELAY_USER "Usuário (RELAY_USER)" "resend"
+  ask_secret RELAY_PASSWORD "Senha ou API key do relay (RELAY_PASSWORD)"
+fi
+
+echo ""
+echo "--- Identidade do painel ---"
+ask BRAND_NAME "Nome do painel (BRAND_NAME)" "Central de E-mail"
+BRAND_OWNER="${BRAND_OWNER:-}"
+if [[ -z "$BRAND_OWNER" ]]; then printf "Seu nome ou empresa, opcional (BRAND_OWNER): "; read -r BRAND_OWNER; fi
 
 # ----- Banco de dados -----
 echo ""
@@ -197,8 +233,30 @@ MAIL_BASE=${MAIL_BASE_ENV}
 # --- Banco de dados ---
 ROUNDCUBE_DB_PASSWORD=${ROUNDCUBE_DB_PASSWORD}
 
+# --- Modo: vazio = só backup | mailserver,tunnel = servidor de e-mail caseiro ---
+COMPOSE_PROFILES=${COMPOSE_PROFILES:-}
+
+# --- Endereço público (certificado TLS e configuração dos clientes) ---
+PUBLIC_IMAP_HOST=${PUBLIC_IMAP_HOST}
+IMAPS_PORT=${IMAPS_PORT:-9993}
+SUBMISSIONS_PORT=${SUBMISSIONS_PORT:-9465}
+
 # --- Roundcube ---
 ROUNDCUBE_DES_KEY=${ROUNDCUBE_DES_KEY}
+
+# --- Recebimento (Cloudflare Email Worker -> inbound) ---
+INBOUND_TOKEN=${INBOUND_TOKEN}
+
+# --- Envio (relay SMTP) ---
+RELAY_HOST=${RELAY_HOST:-smtp.resend.com}
+RELAY_PORT=${RELAY_PORT:-465}
+RELAY_USER=${RELAY_USER:-resend}
+RELAY_PASSWORD=${RELAY_PASSWORD:-}
+
+# --- Identidade do painel (logo: arquivo em imap-admin/static/ ou URL) ---
+BRAND_NAME=${BRAND_NAME}
+BRAND_OWNER=${BRAND_OWNER}
+BRAND_LOGO=${BRAND_LOGO:-logo.svg}
 
 # --- Cloudflare Tunnel ---
 CLOUDFLARE_TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}
@@ -227,6 +285,7 @@ DIRS=(
   "$MAIL_BASE_ENV/dovecot-users"
   "$MAIL_BASE_ENV/imapsync-logs"
   "$MAIL_BASE_ENV/imap-admin-data"
+  "$MAIL_BASE_ENV/certs/live/$PUBLIC_IMAP_HOST"
 )
 for d in "${DIRS[@]}"; do
   mkdir -p "$d"
@@ -241,6 +300,20 @@ if [[ ! -f "$USERS_FILE" ]]; then
   info "Arquivo users criado: $USERS_FILE"
 else
   info "Arquivo users já existe: $USERS_FILE"
+fi
+
+# Certificado provisório autoassinado (o Dovecot não sobe sem cert). Troque pelo
+# Let's Encrypt com scripts/issue-letsencrypt.sh quando o DNS estiver pronto.
+CERT_DIR="$MAIL_BASE_ENV/certs/live/$PUBLIC_IMAP_HOST"
+if [[ ! -f "$CERT_DIR/fullchain.pem" ]]; then
+  if command -v openssl &>/dev/null; then
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 825 \
+      -subj "/CN=$PUBLIC_IMAP_HOST" -keyout "$CERT_DIR/privkey.pem" -out "$CERT_DIR/fullchain.pem" 2>/dev/null
+    chmod 600 "$CERT_DIR/privkey.pem"; chmod 644 "$CERT_DIR/fullchain.pem"
+    warn "Certificado AUTOASSINADO criado em $CERT_DIR (clientes vão alertar até trocar pelo Let's Encrypt)"
+  else
+    warn "openssl não encontrado: coloque fullchain.pem e privkey.pem em $CERT_DIR antes de subir"
+  fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -302,10 +375,11 @@ cat <<SUMMARY
     Roundcube    : ${ROUNDCUBE_TEST_URL}
 
   Próximos passos:
-    1. Abra o Painel Admin e crie uma conta local (ex: usuario@archive.local)
+    1. Abra o Painel Admin, cadastre seu domínio em Domínios e crie uma caixa
     2. A senha é exibida apenas uma vez — salve-a
     3. Faça login no Roundcube com essa conta para validar
-    4. Crie uma Source IMAP para importar emails de origem
+    4. Backup: adicione uma origem IMAP na caixa para importar os e-mails antigos
+    5. Servidor de e-mail: siga o README (Cloudflare Email Routing + Worker + relay)
 
   Comandos úteis:
     Ver logs do painel  : docker logs -f mailarchive_imap_admin

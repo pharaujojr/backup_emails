@@ -1,41 +1,31 @@
-<!doctype html>
-<html lang="pt-BR">
-<head>
-  <meta charset="utf-8"/>
-  <meta name="viewport" content="width=device-width, initial-scale=1"/>
-  <title>Mail Archive — Login</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}"/>
-</head>
-<body>
-<div class="app">
-
-  {% with messages = get_flashed_messages(with_categories=true) %}
-    {% for category, message in messages %}
-      <div class="flash-bar {{ category }}">{{ message }}</div>
-    {% endfor %}
-  {% endwith %}
-
-  <div class="login-wrap">
-    <div class="login-card">
-      <div class="login-logo">
-        <img src="{{ url_for('static', filename='solturi.svg') }}" alt="Solturi" style="height:36px;width:auto;filter:brightness(0) invert(1);opacity:.9"/>
-      </div>
-      <h1 class="login-title">Mail Archive</h1>
-      <p class="login-subtitle">Painel administrativo</p>
-      <form method="post" action="/login" autocomplete="on">
-        <div class="field">
-          <label class="field-label">Usuário</label>
-          <input name="username" type="text" placeholder="admin" required autofocus autocomplete="username"/>
-        </div>
-        <div class="field">
-          <label class="field-label">Senha</label>
-          <input name="password" type="password" placeholder="••••••••" required autocomplete="current-password"/>
-        </div>
-        <button type="submit" class="btn btn-primary" style="width:100%;margin-top:8px">Entrar</button>
-      </form>
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}Entrar{% endblock %}
+{% block shell %}
+<div class="login-page">
+  <section class="login-art">
+    <span class="orb"></span><span class="orb b"></span>
+    <div class="brand">
+      <span class="brand-mark"><img src="{{ brand.logo }}" alt=""></span>
+      <span class="brand-name">{{ brand.owner or brand.name }}{% if brand.owner %}<small>{{ brand.name }}</small>{% endif %}</span>
     </div>
-  </div>
-
+    <h1>Seus e-mails, <em>em casa</em>.</h1>
+    <p>Caixas, domínios e arquivo de e-mails num servidor próprio. Acesse, administre e leia tudo num só lugar.</p>
+  </section>
+  <section class="login-form-side">
+    <div class="login-theme">
+      <button class="btn btn-ghost btn-sm theme-toggle" type="button" onclick="toggleTheme()">
+        <span class="when-dark">{{ icon('moon') }} Escuro</span><span class="when-light">{{ icon('sun') }} Claro</span>
+      </button>
+    </div>
+    <form class="login-card" method="post" action="/login" autocomplete="on">
+      <span class="eyebrow">Acesso restrito</span>
+      <h2>Entrar no painel</h2>
+      <p>Use o login de administrador.</p>
+      <div class="field"><label class="field-label" for="u">Usuário</label><input id="u" name="username" type="text" required autofocus autocomplete="username"/></div>
+      <div class="field"><label class="field-label" for="p">Senha</label><input id="p" name="password" type="password" required autocomplete="current-password"/></div>
+      <button type="submit" class="btn btn-primary btn-block" style="min-height:48px">Entrar</button>
+    </form>
+  </section>
 </div>
-</body>
-</html>
+{% endblock %}

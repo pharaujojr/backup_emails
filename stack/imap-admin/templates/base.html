@@ -1,0 +1,125 @@
+{% from "_icons.html" import icon %}<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>{% block title %}{{ brand.name }}{% endblock %}{% if brand.owner %} · {{ brand.owner }}{% endif %}</title>
+  <script>try{var t=localStorage.getItem('mailarchive-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)}catch(e){}</script>
+  <link rel="icon" href="{{ brand.logo }}"/>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=2"/>
+</head>
+<body class="{% block body_class %}{% endblock %}">
+
+<div class="flash-stack" id="flash-stack">
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% for category, message in messages %}
+  <div class="flash {{ category }}" data-msg>
+    <span class="ico">{{ '✓' if category == 'success' else '!' }}</span>
+    <span class="msg">{{ message }}</span>
+    <button type="button" aria-label="Fechar" onclick="this.parentElement.remove()">&times;</button>
+  </div>
+  {% endfor %}
+{% endwith %}
+</div>
+
+{% block shell %}
+<div class="mobile-bar">
+  <button type="button" onclick="document.body.classList.toggle('nav-open')" aria-label="Menu">{{ icon('menu') }}</button>
+  <a class="brand" href="/"><span class="brand-mark"><img src="{{ brand.logo }}" alt=""></span><span class="brand-name">{{ brand.name }}</span></a>
+</div>
+<div class="app-shell">
+  <aside class="sidebar">
+    <a class="brand" href="/">
+      <span class="brand-mark"><img src="{{ brand.logo }}" alt=""></span>
+      <span class="brand-name">{{ brand.name }}{% if brand.owner %}<small>{{ brand.owner }}</small>{% endif %}</span>
+    </a>
+
+    <nav class="nav-group">
+      <a class="nav-link {{ 'active' if active == 'overview' }}" href="/">{{ icon('home') }}<span>Visão geral</span></a>
+      <a class="nav-link {{ 'active' if active == 'domains' }}" href="/dominios">{{ icon('globe') }}<span>Domínios</span></a>
+      <a class="nav-link {{ 'active' if active == 'logs' }}" href="/logs">{{ icon('list') }}<span>Sincronizações</span></a>
+    </nav>
+
+    <nav class="nav-group">
+      <div class="nav-label"><span>Domínios</span><a href="/dominios#novo" title="Cadastrar domínio">+ novo</a></div>
+      {% for d in nav_domains %}
+      <a class="nav-link nav-domain {{ 'active' if active_domain == d.name }}" href="{{ url_for('domain_page', name=d.name) }}" title="{{ d.label or d.name }}">
+        <span class="dot"></span><span class="nm">{{ d.name }}</span><span class="count">{{ d.n }}</span>
+      </a>
+      {% else %}
+      <p class="nav-label" style="text-transform:none;letter-spacing:0">Nenhum domínio</p>
+      {% endfor %}
+    </nav>
+
+    <div class="sidebar-foot">
+      <div class="side-user">
+        <span class="avatar">{{ (session.get('admin_user') or 'a')[:1]|upper }}</span>
+        <div><div class="nm">{{ session.get('admin_user') or 'admin' }}</div><div class="rl">Administrador</div></div>
+      </div>
+      <button class="side-btn theme-toggle" type="button" onclick="toggleTheme()">
+        <span class="when-dark">{{ icon('moon') }} Tema escuro</span><span class="when-light">{{ icon('sun') }} Tema claro</span>
+      </button>
+      <button class="side-btn" type="button" onclick="openModal('modal-admin-password')">{{ icon('key') }} Senha do painel</button>
+      <form method="post" action="/dovecot/reload" onsubmit="return confirm('Recarregar o Dovecot derruba as sessões IMAP abertas (inclusive sincronizações em andamento). Continuar?')">
+        <button class="side-btn" type="submit">{{ icon('refresh') }} Recarregar Dovecot</button>
+      </form>
+      <form method="post" action="/logout"><button class="side-btn" type="submit">{{ icon('logout') }} Sair</button></form>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div class="page">
+      {% block content %}{% endblock %}
+    </div>
+  </main>
+</div>
+
+<div class="modal-overlay" id="modal-admin-password">
+  <div class="modal">
+    <div class="modal-header"><span class="modal-title">Senha do painel</span><button class="modal-close" type="button" onclick="closeModal('modal-admin-password')">&times;</button></div>
+    <form method="post" action="/admin/password">
+      <div class="modal-body">
+        <div class="field"><label class="field-label">Senha atual</label><input name="current_password" type="password" autocomplete="current-password" required/></div>
+        <div class="field"><label class="field-label">Nova senha (mínimo 12 caracteres)</label><input name="new_password" type="password" autocomplete="new-password" minlength="12" required/></div>
+        <div class="field"><label class="field-label">Confirmar nova senha</label><input name="confirm_password" type="password" autocomplete="new-password" minlength="12" required/></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" onclick="closeModal('modal-admin-password')">Cancelar</button>
+        <button type="submit" class="btn btn-primary">Salvar</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% block modals %}{% endblock %}
+{% endblock %}
+
+<script>
+function openModal(id){document.getElementById(id).classList.add('open');document.body.style.overflow='hidden';}
+function closeModal(id){document.getElementById(id).classList.remove('open');document.body.style.overflow='';}
+// Fecha só com clique que começa E termina no fundo escuro: selecionar texto num campo
+// e soltar o mouse fora da janela não pode fechá-la.
+document.querySelectorAll('.modal-overlay').forEach(o=>{
+  let downOnOverlay=false;
+  o.addEventListener('mousedown',e=>{downOnOverlay=(e.target===o);});
+  o.addEventListener('click',e=>{if(downOnOverlay&&e.target===o)closeModal(o.id);downOnOverlay=false;});
+});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){document.querySelectorAll('.modal-overlay.open').forEach(o=>closeModal(o.id));document.body.classList.remove('nav-open');}});
+document.addEventListener('click',e=>{if(document.body.classList.contains('nav-open')&&!e.target.closest('.sidebar,.mobile-bar'))document.body.classList.remove('nav-open');});
+function toggleTheme(){
+  const root=document.documentElement;
+  const cur=root.getAttribute('data-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');
+  const next=cur==='dark'?'light':'dark';
+  root.setAttribute('data-theme',next);
+  try{localStorage.setItem('mailarchive-theme',next);}catch(e){}
+}
+function escHtml(s){return String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+// Senhas exibidas uma única vez: destaca para copiar e não some sozinha
+document.querySelectorAll('.flash [data-msg], .flash .msg').forEach(el=>{
+  const m=el.textContent.match(/^(.*\(mostrar 1x\):\s*)(\S+)(.*)$/s);
+  if(m){el.innerHTML=escHtml(m[1])+'<code title="Clique para selecionar">'+escHtml(m[2])+'</code>'+escHtml(m[3]);el.closest('.flash').dataset.keep='1';}
+});
+document.querySelectorAll('.flash.success:not([data-keep])').forEach(f=>setTimeout(()=>f.remove(),7000));
+</script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

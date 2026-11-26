@@ -1,3 +1,10 @@
+# Mail Archive Stack — backup de e-mails + servidor de e-mail caseiro.
+# Configure tudo pelo .env (veja .env.example ou rode ./setup.sh).
+#
+# Modo "só backup": suba sem os perfis extras (db, dovecot, roundcube, imapsync, imap_admin).
+# Modo "servidor de e-mail": acrescente o perfil `mailserver` (inbound + mailout) e o
+# perfil `tunnel` (cloudflared), ex.:  COMPOSE_PROFILES=mailserver,tunnel no .env.
+
 services:
   db:
     image: postgres:16-alpine
@@ -13,11 +20,20 @@ services:
   dovecot:
     image: dovecot/dovecot:latest
     container_name: mailarchive_dovecot
+    ports:
+      # Portas altas porque provedores residenciais costumam bloquear 993/465/587.
+      - "${IMAPS_PORT:-9993}:31993"        # IMAP com TLS (clientes de e-mail)
+      - "${SUBMISSIONS_PORT:-9465}:31465"  # SMTP de envio com TLS
+      - "${IMAP_LAN_PORT:-5143}:31143"     # IMAP sem TLS (só rede local)
+      - "${SUBMISSION_LAN_PORT:-5587}:31587"
     volumes:
       - ${MAIL_BASE}/mail:/srv/vmail
       - ./dovecot-conf/auth.conf:/etc/dovecot/conf.d/auth.conf:ro
       - ./dovecot-conf/99-archive.conf:/etc/dovecot/conf.d/99-archive.conf:ro
+      - ./dovecot-conf/zz-ssl-le.conf:/etc/dovecot/conf.d/zz-ssl-le.conf:ro
+      # Monta a PASTA (não o arquivo): o painel troca o inode do `users` ao regravar.
       - ${MAIL_BASE}/dovecot-users:/etc/dovecot/dovecot-users:ro
+      - ${MAIL_BASE}/certs/live/${PUBLIC_IMAP_HOST}:/etc/dovecot/ssl-le:ro
     restart: unless-stopped
 
   roundcube:
@@ -27,46 +43,34 @@ services:
       - db
       - dovecot
     ports:
-      - "8080:80"
+      - "${ROUNDCUBE_PORT:-8080}:80"
     environment:
       ROUNDCUBEMAIL_DB_TYPE: pgsql
       ROUNDCUBEMAIL_DB_HOST: db
       ROUNDCUBEMAIL_DB_NAME: roundcube
       ROUNDCUBEMAIL_DB_USER: roundcube
       ROUNDCUBEMAIL_DB_PASSWORD: ${ROUNDCUBE_DB_PASSWORD}
-
-      # IMAP points to dovecot container (internal docker network)
       ROUNDCUBEMAIL_DEFAULT_HOST: dovecot
       ROUNDCUBEMAIL_DEFAULT_PORT: 31143
-
-      # Disable SMTP (archive/reading only)
-      ROUNDCUBEMAIL_SMTP_SERVER: ""
-      ROUNDCUBEMAIL_SMTP_PORT: "0"
-
+      # Envio pelo mailout (perfil mailserver). No modo só backup o envio falha, o que é esperado.
+      ROUNDCUBEMAIL_SMTP_SERVER: mailarchive_mailout
+      ROUNDCUBEMAIL_SMTP_PORT: "10025"
       ROUNDCUBEMAIL_DES_KEY: ${ROUNDCUBE_DES_KEY}
       ROUNDCUBEMAIL_SKIN: elastic
+      ROUNDCUBEMAIL_PLUGINS: archive,zipdownload,admin_autologin
+      ROUNDCUBE_AUTOLOGIN_SECRET: ${MASTER_KEY}
+      ROUNDCUBE_AUTOLOGIN_EXCHANGE_URL: http://imap_admin:5000/internal/roundcube/autologin
     volumes:
       - ${MAIL_BASE}/roundcube-config:/var/roundcube/config
+      - ./roundcube-admin-autologin:/var/www/html/plugins/admin_autologin:ro
     restart: unless-stopped
 
-  cloudflared:
-    image: cloudflare/cloudflared:latest
-    container_name: mailarchive_cloudflared
-    depends_on:
-      - roundcube
-    command: tunnel --no-autoupdate run
-    environment:
-      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN}
-    restart: unless-stopped
-
-  # Optional helper container for running imapsync on-demand
   imapsync:
     image: gilleslamiral/imapsync:latest
     container_name: mailarchive_imapsync
     entrypoint: ["sleep", "infinity"]
     volumes:
       - ${MAIL_BASE}/imapsync-logs:/logs
-      - ${MAIL_BASE}/stack/run-imapsync.sh:/run-imapsync.sh:ro
     restart: unless-stopped
 
   imap_admin:
@@ -78,10 +82,9 @@ services:
       - roundcube
       - imapsync
     ports:
-      - "8081:5000"
+      - "${ADMIN_PORT:-8081}:5000"
     environment:
       IMAP_ADMIN_DB: /data/imap_admin.db
-      IMAP_ADMIN_RUN_TIMEOUT: "7200"
       MASTER_KEY: ${MASTER_KEY}
       FLASK_SECRET_KEY: ${FLASK_SECRET_KEY}
       ADMIN_USER: ${ADMIN_USER}
@@ -95,10 +98,74 @@ services:
       DOVECOT_IMAP_PORT: "31143"
       ROUNDCUBE_TEST_URL: ${ROUNDCUBE_TEST_URL}
       ROUNDCUBE_PROD_URL: ${ROUNDCUBE_PROD_URL}
+      PUBLIC_IMAP_HOST: ${PUBLIC_IMAP_HOST}
+      PUBLIC_IMAP_PORT: ${IMAPS_PORT:-9993}
+      PUBLIC_SMTP_PORT: ${SUBMISSIONS_PORT:-9465}
+      BRAND_NAME: ${BRAND_NAME:-Central de E-mail}
+      BRAND_OWNER: ${BRAND_OWNER:-}
+      BRAND_LOGO: ${BRAND_LOGO:-logo.svg}
     volumes:
       - ${MAIL_BASE}/imap-admin-data:/data
       - ${MAIL_BASE}/dovecot-users:/data/dovecot-users
       - ${MAIL_BASE}/mail:/data/mail
       - ${MAIL_BASE}/imapsync-logs:/data/imapsync-logs
+      # O painel dispara o imapsync e recarrega o Dovecot via Docker: proteja o acesso a ele.
       - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Perfil "mailserver": recebimento (Cloudflare Email Routing) e envio (relay SMTP)
+  # ---------------------------------------------------------------------------
+  inbound:
+    profiles: ["mailserver"]
+    build:
+      context: ./inbound
+    container_name: mailarchive_inbound
+    depends_on:
+      - dovecot
+    environment:
+      INBOUND_TOKEN: ${INBOUND_TOKEN}
+      DOVECOT_LMTP_HOST: mailarchive_dovecot
+      DOVECOT_LMTP_PORT: "31023"
+      USERS_FILE: /data/dovecot-users/users
+      GUNICORN_CMD_ARGS: "--access-logfile - --error-logfile -"
+    volumes:
+      - ${MAIL_BASE}/dovecot-users:/data/dovecot-users:ro
+    ports:
+      - "127.0.0.1:8088:5000"
+    restart: unless-stopped
+
+  mailout:
+    profiles: ["mailserver"]
+    build:
+      context: ./mailout
+    container_name: mailarchive_mailout
+    depends_on:
+      - dovecot
+    environment:
+      RELAY_HOST: ${RELAY_HOST:-smtp.resend.com}
+      RELAY_PORT: ${RELAY_PORT:-465}
+      RELAY_USER: ${RELAY_USER:-resend}
+      RELAY_PASSWORD: ${RELAY_PASSWORD}
+      # Fallback: o painel grava dovecot-users/local-domains com os domínios cadastrados.
+      LOCAL_DOMAINS: ${LOCAL_DOMAINS:-}
+      DOVECOT_LMTP_HOST: mailarchive_dovecot
+      DOVECOT_LMTP_PORT: "31023"
+      USERS_FILE: /data/dovecot-users/users
+    volumes:
+      - ${MAIL_BASE}/dovecot-users:/data/dovecot-users:ro
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Perfil "tunnel": publica webmail e o endpoint /inbound sem abrir portas HTTP
+  # ---------------------------------------------------------------------------
+  cloudflared:
+    profiles: ["tunnel"]
+    image: cloudflare/cloudflared:latest
+    container_name: mailarchive_cloudflared
+    depends_on:
+      - roundcube
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN}
     restart: unless-stopped

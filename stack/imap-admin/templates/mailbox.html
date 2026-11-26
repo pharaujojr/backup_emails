@@ -1,0 +1,106 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon, folder_icon %}
+{% block title %}{{ account.email }}{% endblock %}
+
+{% macro q(extra={}) -%}
+{%- set params = {'pasta': folder.raw} -%}
+{%- if query %}{% set _ = params.update({'q': query}) %}{% endif -%}
+{%- if page > 1 %}{% set _ = params.update({'p': page}) %}{% endif -%}
+{%- set _ = params.update(extra) -%}
+{{ url_for('mailbox', account_id=account.id, **params) }}
+{%- endmacro %}
+
+{% block content %}
+<div class="page-head" style="margin-bottom:18px">
+  <div>
+    <span class="eyebrow"><a href="{{ url_for('domain_page', name=account.domain) }}">{{ account.domain }}</a></span>
+    <h1 style="font-size:clamp(24px,2.6vw,34px)">{{ account.email.split('@')[0] }}<em>@{{ account.domain }}</em></h1>
+  </div>
+  <div class="head-actions">
+    <form method="get" action="{{ url_for('mailbox', account_id=account.id) }}" class="search">
+      {{ icon('search') }}<input type="hidden" name="pasta" value="{{ folder.raw }}"/>
+      <input type="search" name="q" value="{{ query }}" placeholder="Buscar por remetente ou assunto"/>
+    </form>
+    <form method="post" action="/accounts/{{ account.id }}/webmail-login" target="_blank" rel="noopener">
+      <button class="btn btn-ghost" type="submit">{{ icon('external') }} Abrir no webmail</button>
+    </form>
+  </div>
+</div>
+
+<div class="mbx {{ 'reading' if message }}">
+  <nav class="mbx-folders" aria-label="Pastas">
+    {% for f in folders %}
+    <a class="mbx-folder {{ 'active' if f.raw == folder.raw }}" href="{{ url_for('mailbox', account_id=account.id, pasta=f.raw) }}" title="{{ f.label }}">
+      {{ folder_icon(f.kind) }}<span class="nm">{{ f.label }}</span>
+    </a>
+    {% endfor %}
+  </nav>
+
+  <section class="mbx-list">
+    <div class="mbx-list-head">
+      <div class="row">
+        <b>{{ folder.label }}</b>
+        <span>{% if query %}{{ found }} de {{ total_folder }}{% else %}{{ total_folder }} mensage{{ 'm' if total_folder == 1 else 'ns' }}{% endif %}</span>
+      </div>
+      {% if query %}<div class="row"><span>Busca: “{{ query }}”</span><a href="{{ url_for('mailbox', account_id=account.id, pasta=folder.raw) }}" style="color:var(--accent);font-weight:700">limpar</a></div>{% endif %}
+    </div>
+    <div class="mbx-items">
+      {% for m in messages %}
+      <a class="mbx-item {{ 'unread' if not m.seen }} {{ 'active' if m.uid == uid }}" href="{{ q({'uid': m.uid}) }}">
+        <div class="top"><span class="from">{{ m.from or '(sem remetente)' }}</span><span class="when">{{ m.date }}</span></div>
+        <div class="subj">{% if m.flagged %}{{ icon('star') }}{% endif %}{% if m.multipart %}{{ icon('paperclip') }}{% endif %}<span style="overflow:hidden;text-overflow:ellipsis">{{ m.subject }}</span></div>
+      </a>
+      {% else %}
+      <div class="mbx-placeholder">{{ icon('inbox') }}<div>{{ 'Nada encontrado.' if query else 'Pasta vazia.' }}</div></div>
+      {% endfor %}
+    </div>
+    {% if pages > 1 %}
+    <div class="mbx-pager">
+      {% if page > 1 %}<a class="btn btn-ghost btn-sm" href="{{ url_for('mailbox', account_id=account.id, pasta=folder.raw, q=query or None, p=page-1) }}">Mais novas</a>{% else %}<span></span>{% endif %}
+      <span>{{ page }} / {{ pages }}</span>
+      {% if page < pages %}<a class="btn btn-ghost btn-sm" href="{{ url_for('mailbox', account_id=account.id, pasta=folder.raw, q=query or None, p=page+1) }}">Mais antigas</a>{% else %}<span></span>{% endif %}
+    </div>
+    {% endif %}
+  </section>
+
+  <section class="mbx-read">
+    {% if message %}
+    <header class="mbx-read-head">
+      <a class="btn btn-quiet btn-sm mbx-back" href="{{ q() }}">{{ icon('back') }} Voltar</a>
+      <h2>{{ message.subject }}</h2>
+      <dl>
+        <dt>De</dt><dd>{{ message.from }}</dd>
+        <dt>Para</dt><dd>{{ message.to }}</dd>
+        {% if message.cc %}<dt>Cc</dt><dd>{{ message.cc }}</dd>{% endif %}
+        <dt>Data</dt><dd>{{ message.date_full or '—' }}</dd>
+      </dl>
+      <div class="mbx-read-tools">
+        <a class="btn btn-ghost btn-sm" href="{{ url_for('mailbox_eml', account_id=account.id, pasta=folder.raw, uid=uid) }}">{{ icon('download') }} Baixar .eml</a>
+      </div>
+    </header>
+    {% if message.remote_images and not allow_remote %}
+    <div class="mbx-notice"><span>{{ icon('shield') }} Imagens externas bloqueadas para proteger a privacidade.</span>
+      <a class="btn btn-ghost btn-sm" href="{{ q({'uid': uid, 'imagens': '1'}) }}">{{ icon('image') }} Mostrar</a></div>
+    {% endif %}
+    <div class="mbx-body">
+      {% if message.html %}
+      <iframe sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" srcdoc="{{ message.html }}" title="Conteúdo da mensagem"></iframe>
+      {% elif message.text %}
+      <pre>{{ message.text }}</pre>
+      {% else %}
+      <div class="mbx-placeholder">Mensagem sem corpo de texto.</div>
+      {% endif %}
+    </div>
+    {% if message.attachments %}
+    <div class="mbx-attach">
+      {% for att in message.attachments %}
+      <a class="attach" href="{{ url_for('mailbox_attachment', account_id=account.id, pasta=folder.raw, uid=uid, n=att.index) }}">{{ icon('paperclip') }} {{ att.filename }} <small>{{ att.size|bytes_fmt }}</small></a>
+      {% endfor %}
+    </div>
+    {% endif %}
+    {% else %}
+    <div class="mbx-placeholder">{{ icon('mail') }}<div>Selecione uma mensagem para ler.</div><div style="font-size:12px;margin-top:6px">Somente leitura: nada é marcado como lido.</div></div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

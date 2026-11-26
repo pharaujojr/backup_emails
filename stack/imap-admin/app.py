@@ -1,5 +1,13 @@
+import email
+import email.parser
+import email.policy
+import hashlib
+import hmac
+import imaplib
+import json
 import os
 import re
+import secrets
 import shlex
 import sqlite3
 import tempfile
@@ -10,6 +18,9 @@ from datetime import datetime, timezone, timedelta
 from functools import wraps
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlencode, urlparse
+
+import dns.resolver
 
 import docker
 from docker.errors import APIError, NotFound
@@ -17,22 +28,37 @@ from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from cryptography.fernet import Fernet, InvalidToken
-from flask import Flask, Response, flash, g, redirect, render_template, request, session, url_for
+from flask import Flask, Response, abort, flash, g, redirect, render_template, request, session, url_for
 from passlib.hash import sha512_crypt
 from werkzeug.security import check_password_hash, generate_password_hash
 
 DATABASE = Path(os.environ.get("IMAP_ADMIN_DB", "/data/imap_admin.db"))
 RUN_TIMEOUT = int(os.environ.get("IMAP_ADMIN_RUN_TIMEOUT", "7200"))
+SYNC_ATTEMPTS = int(os.environ.get("IMAP_ADMIN_SYNC_ATTEMPTS", "4"))
+SYNC_RETRY_DELAY = int(os.environ.get("IMAP_ADMIN_SYNC_RETRY_DELAY", "60"))
 MASTER_KEY = os.environ.get("MASTER_KEY", "")
 FLASK_SECRET_KEY = os.environ.get("FLASK_SECRET_KEY", "")
 ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 ROUND_CUBE_TEST_URL = os.environ.get("ROUNDCUBE_TEST_URL", "http://<NAS_IP>:8080")
 ROUND_CUBE_PROD_URL = os.environ.get("ROUNDCUBE_PROD_URL", "https://webmail.example.com")
+ROUND_CUBE_AUTOLOGIN_TTL_SECONDS = int(os.environ.get("ROUNDCUBE_AUTOLOGIN_TTL_SECONDS", "120"))
 
 DOVECOT_USERS_FILE = Path(os.environ.get("DOVECOT_USERS_FILE", "/data/dovecot-users/users"))
 USERS_FILE_MODE = int(os.environ.get("DOVECOT_USERS_FILE_MODE", "644"), 8)
 MAIL_ROOT = Path(os.environ.get("MAIL_ROOT", "/data/mail"))
+# Lista de domínios locais lida pelo mailout (entrega local sem passar pelo Resend).
+LOCAL_DOMAINS_FILE = Path(os.environ.get("LOCAL_DOMAINS_FILE", str(DOVECOT_USERS_FILE.parent / "local-domains")))
+PUBLIC_IMAP_HOST = os.environ.get("PUBLIC_IMAP_HOST", "imap.example.com")
+# Identidade visual do painel (troque pelo seu nome/logo sem mexer no código).
+BRAND_NAME = os.environ.get("BRAND_NAME", "Central de E-mail")
+BRAND_OWNER = os.environ.get("BRAND_OWNER", "")
+# Arquivo em static/ (ex.: minha-logo.png) ou URL absoluta.
+BRAND_LOGO = os.environ.get("BRAND_LOGO", "logo.svg")
+PUBLIC_IMAP_PORT = os.environ.get("PUBLIC_IMAP_PORT", "9993")
+PUBLIC_SMTP_PORT = os.environ.get("PUBLIC_SMTP_PORT", "9465")
+MAILBOX_PAGE_SIZE = 50
+MAILDIR_SIZE_CACHE_TTL = int(os.environ.get("MAILDIR_SIZE_CACHE_TTL", "300"))
 IMAPSYNC_LOG_ROOT = Path(os.environ.get("IMAPSYNC_LOG_ROOT", "/data/imapsync-logs"))
 IMAPSYNC_CONTAINER = os.environ.get("IMAPSYNC_CONTAINER", "mailarchive_imapsync")
 DOVECOT_IMAP_HOST = os.environ.get("DOVECOT_IMAP_HOST", "mailarchive_dovecot")
@@ -74,6 +100,7 @@ def _duration_fmt(started: Optional[str], finished: Optional[str]) -> str:
 
 
 app.jinja_env.globals["duration_fmt"] = _duration_fmt
+app.jinja_env.filters["bytes_fmt"] = lambda v: _format_bytes(v)
 
 
 BRT = timezone(timedelta(hours=-4))  # America/Cuiaba (UTC-4)
@@ -95,11 +122,14 @@ def _fmt_brt(iso_str: Optional[str]) -> Optional[str]:
 
 db_lock = threading.Lock()
 users_file_lock = threading.Lock()
+bootstrap_lock = threading.Lock()
+scheduler_boot_lock = threading.Lock()
 executor = ThreadPoolExecutor(max_workers=4)
 running_sources = set()
 running_sources_lock = threading.Lock()
-running_exec_ids: dict = {}  # source_id -> (exec_id, user1) for kill support
-running_exec_ids_lock = threading.Lock()
+maildir_size_cache = {}
+maildir_size_pending = set()
+maildir_size_cache_lock = threading.Lock()
 
 scheduler = BackgroundScheduler(
     jobstores={"default": SQLAlchemyJobStore(url=f"sqlite:///{DATABASE}")},
@@ -107,6 +137,7 @@ scheduler = BackgroundScheduler(
     timezone="UTC",
 )
 scheduler_started = False
+bootstrapped = False
 
 
 def utcnow_iso():
@@ -195,10 +226,32 @@ def init_db():
 
             CREATE INDEX IF NOT EXISTS idx_source_runs_source_id ON source_runs(source_id);
             CREATE INDEX IF NOT EXISTS idx_source_runs_started_at ON source_runs(started_at);
+
+            CREATE TABLE IF NOT EXISTS roundcube_autologin_tokens (
+                token_hash TEXT PRIMARY KEY,
+                local_account_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                used_at TEXT,
+                FOREIGN KEY(local_account_id) REFERENCES local_accounts(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_roundcube_autologin_expires_at
+            ON roundcube_autologin_tokens(expires_at);
+
+            CREATE TABLE IF NOT EXISTS domains (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                label TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
             """
         )
         ensure_text_columns(conn)
+        seed_domains(conn)
         conn.commit()
+        write_local_domains_file(conn)
         conn.close()
 
 
@@ -304,6 +357,49 @@ def decrypt_secret(value):
         return get_fernet().decrypt(value.encode("utf-8")).decode("utf-8")
     except (InvalidToken, ValueError, TypeError) as exc:
         raise RuntimeError("Unable to decrypt stored secret. Check MASTER_KEY.") from exc
+
+
+def token_hash(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def issue_roundcube_autologin_token(conn, account_id):
+    token = secrets.token_urlsafe(32)
+    now = datetime.now(timezone.utc)
+    expires = now + timedelta(seconds=ROUND_CUBE_AUTOLOGIN_TTL_SECONDS)
+    conn.execute(
+        "DELETE FROM roundcube_autologin_tokens WHERE expires_at < ? OR used_at IS NOT NULL",
+        (now.isoformat(timespec="seconds"),),
+    )
+    conn.execute(
+        """
+        INSERT INTO roundcube_autologin_tokens
+        (token_hash, local_account_id, created_at, expires_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        (
+            token_hash(token),
+            account_id,
+            now.isoformat(timespec="seconds"),
+            expires.isoformat(timespec="seconds"),
+        ),
+    )
+    conn.commit()
+    return token
+
+
+def roundcube_autologin_signature(token):
+    if not MASTER_KEY:
+        return ""
+    return hmac.new(MASTER_KEY.encode("utf-8"), token.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def json_response(payload, status=200):
+    return Response(
+        json.dumps(payload),
+        status=status,
+        mimetype="application/json",
+    )
 
 
 def generate_password():
@@ -453,20 +549,114 @@ def validate_email(email):
         raise ValueError("Email inválido")
 
 
-def maildir_size_fmt(email: str) -> str:  # noqa: E501
-    """Return human-readable total size of the user's mail directory."""
-    user_root = MAIL_ROOT / email
-    if not user_root.exists():
-        return "0 B"
-    try:
-        total = sum(f.stat().st_size for f in user_root.rglob("*") if f.is_file())
-    except OSError:
-        return "?"
+DOMAIN_RE = re.compile(r"^(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+LOCAL_PART_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._+-]{0,62}[a-z0-9])?$")
+
+
+def email_domain(address):
+    return (address or "").rsplit("@", 1)[-1].lower()
+
+
+def validate_domain_name(name):
+    if not DOMAIN_RE.match(name or ""):
+        raise ValueError(f"Domínio inválido: {name}")
+
+
+def seed_domains(conn):
+    """Cadastra os domínios que já têm contas (instalações anteriores ao cadastro de domínios)."""
+    rows = conn.execute("SELECT DISTINCT email FROM local_accounts").fetchall()
+    now = utcnow_iso()
+    for name in sorted({email_domain(r["email"]) for r in rows}):
+        if DOMAIN_RE.match(name):
+            conn.execute("INSERT OR IGNORE INTO domains (name, created_at) VALUES (?, ?)", (name, now))
+
+
+def write_local_domains_file(conn):
+    names = [r["name"] for r in conn.execute("SELECT name FROM domains ORDER BY name").fetchall()]
+    LOCAL_DOMAINS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    content = "# gerado pelo imap-admin: dominios entregues localmente pelo mailout\n" + "".join(f"{n}\n" for n in names)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", delete=False, dir=str(LOCAL_DOMAINS_FILE.parent), prefix="local-domains.", suffix=".tmp"
+    ) as tmp:
+        tmp.write(content)
+        tmp_path = Path(tmp.name)
+    os.chmod(tmp_path, 0o644)
+    os.replace(tmp_path, LOCAL_DOMAINS_FILE)
+
+
+def _format_bytes(total) -> str:
+    if total is None:
+        return "calculando"
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if total < 1024:
             return f"{total:.1f} {unit}" if unit != "B" else f"{total} {unit}"
         total /= 1024
     return f"{total:.1f} PB"
+
+
+def _calculate_maildir_size(user_root: Path) -> int:
+    total = 0
+    pending = [user_root]
+    while pending:
+        current = pending.pop()
+        with os.scandir(current) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry.path))
+                    elif entry.is_file(follow_symlinks=False):
+                        total += entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+    return total
+
+
+def _refresh_maildir_size(cache_key: str, user_root: Path, root_mtime_ns: int) -> None:
+    try:
+        value = _calculate_maildir_size(user_root)
+    except OSError:
+        value = None
+    now = time.monotonic()
+    with maildir_size_cache_lock:
+        maildir_size_cache[cache_key] = {
+            "root_mtime_ns": root_mtime_ns,
+            "checked_at": now,
+            "value": value,
+        }
+        maildir_size_pending.discard(cache_key)
+
+
+def maildir_size_fmt(email: str) -> str:
+    return _format_bytes(maildir_size_bytes(email))
+
+
+def maildir_size_bytes(email: str):
+    """Tamanho do Maildir em bytes (cache); None enquanto o primeiro cálculo roda em segundo plano."""
+    user_root = MAIL_ROOT / email
+    if not user_root.exists():
+        return 0
+
+    now = time.monotonic()
+    cache_key = str(user_root)
+    try:
+        root_mtime_ns = user_root.stat().st_mtime_ns
+    except OSError:
+        return None
+
+    with maildir_size_cache_lock:
+        cached = maildir_size_cache.get(cache_key)
+        if cached and cached["root_mtime_ns"] == root_mtime_ns:
+            if now - cached["checked_at"] < MAILDIR_SIZE_CACHE_TTL:
+                return cached["value"]
+            stale_value = cached["value"]
+        else:
+            stale_value = None
+
+        if cache_key not in maildir_size_pending:
+            maildir_size_pending.add(cache_key)
+            executor.submit(_refresh_maildir_size, cache_key, user_root, root_mtime_ns)
+
+    return stale_value
 
 
 def ensure_maildir(email):
@@ -561,9 +751,14 @@ def rebuild_dovecot_users_file(conn):
 
 
 def _dovecot_reload(container):
-    """Run doveadm reload and wait briefly for the auth worker to re-read passwd-file."""
-    exec_text(container, ["doveadm", "reload"])
-    time.sleep(1.5)
+    """Make the auth worker see the freshly written passwd-file.
+
+    Não usa `doveadm reload`: com shutdown_clients=yes ele derruba todas as sessões
+    IMAP abertas, inclusive sincronizações do imapsync em andamento. O passwd-file é
+    relido sozinho quando o mtime muda; aqui só limpamos o cache de auth por garantia.
+    """
+    exec_text(container, ["doveadm", "auth", "cache", "flush"])
+    time.sleep(0.5)
 
 
 def verify_dovecot_auth(email, password):
@@ -594,6 +789,15 @@ def sync_dovecot_users_file_or_rollback(conn, email=None, password=None):
     except Exception:
         conn.rollback()
         raise
+
+
+def back(fallback="index"):
+    """Volta para a página de onde a ação partiu (mesmo host), senão para o fallback."""
+    ref = request.referrer or ""
+    parsed = urlparse(ref)
+    if ref and parsed.netloc == request.host and not parsed.path.startswith("/login"):
+        return redirect(ref)
+    return redirect(url_for(fallback))
 
 
 def login_required(fn):
@@ -721,6 +925,10 @@ def run_imapsync_job(source_id, trigger_type):
             "--syncinternaldates",
             "--subscribeall",
             "--nofoldersizes",
+            "--reconnectretry1",
+            "20",
+            "--reconnectretry2",
+            "20",
         ]
 
         security1 = (source["security1"] or "ssl").lower()
@@ -760,27 +968,32 @@ def run_imapsync_job(source_id, trigger_type):
         conn.commit()
 
         client = docker.from_env()
-        container = get_running_container(client, IMAPSYNC_CONTAINER, wait_timeout=45)
-        exec_id = client.api.exec_create(container.id, cmd=cmd)["Id"]
-
-        with running_exec_ids_lock:
-            running_exec_ids[source_id] = (exec_id, source["user1"])
-
         with open(log_file_path, "w", encoding="utf-8") as log_file:
-            log_file.write(f"# {utcnow_iso()} {cmd_redacted}\n")
-            stream = client.api.exec_start(exec_id, stream=True, demux=True)
-            for stdout_chunk, stderr_chunk in stream:
-                if stdout_chunk:
-                    piece = stdout_chunk.decode("utf-8", errors="replace")
-                    log_file.write(redact_text(piece, [password1, password2]))
-                    log_file.flush()
-                if stderr_chunk:
-                    piece = stderr_chunk.decode("utf-8", errors="replace")
-                    log_file.write(redact_text(piece, [password1, password2]))
-                    log_file.flush()
+            for attempt in range(1, SYNC_ATTEMPTS + 1):
+                container = get_running_container(client, IMAPSYNC_CONTAINER, wait_timeout=45)
+                exec_id = client.api.exec_create(container.id, cmd=cmd)["Id"]
+                log_file.write(f"# {utcnow_iso()} tentativa {attempt}/{SYNC_ATTEMPTS}: {cmd_redacted}\n")
+                stream = client.api.exec_start(exec_id, stream=True, demux=True)
+                for stdout_chunk, stderr_chunk in stream:
+                    if stdout_chunk:
+                        piece = stdout_chunk.decode("utf-8", errors="replace")
+                        log_file.write(redact_text(piece, [password1, password2]))
+                        log_file.flush()
+                    if stderr_chunk:
+                        piece = stderr_chunk.decode("utf-8", errors="replace")
+                        log_file.write(redact_text(piece, [password1, password2]))
+                        log_file.flush()
 
-        inspect = client.api.exec_inspect(exec_id)
-        exit_code = int(inspect.get("ExitCode", 1))
+                inspect = client.api.exec_inspect(exec_id)
+                exit_code = int(inspect.get("ExitCode", 1))
+                # Login recusado na origem (16) não melhora tentando de novo; o resto
+                # (queda de conexão, Dovecot reiniciando, APPEND falhando) retoma de onde
+                # parou, porque o imapsync pula o que já foi copiado.
+                if exit_code in (0, 16) or attempt == SYNC_ATTEMPTS:
+                    break
+                log_file.write(f"\n# {utcnow_iso()} saiu com código {exit_code}; nova tentativa em {SYNC_RETRY_DELAY}s\n")
+                log_file.flush()
+                time.sleep(SYNC_RETRY_DELAY)
         duration = int(time.time() - start_ts)
         status = "success" if exit_code == 0 else "fail"
         log_size = Path(log_file_path).stat().st_size if Path(log_file_path).exists() else 0
@@ -836,15 +1049,62 @@ def run_imapsync_job(source_id, trigger_type):
         conn.close()
         with running_sources_lock:
             running_sources.discard(source_id)
-        with running_exec_ids_lock:
-            running_exec_ids.pop(source_id, None)
+
+
+def bootstrap_once():
+    global bootstrapped
+    if bootstrapped:
+        return
+    with bootstrap_lock:
+        if bootstrapped:
+            return
+        init_db()
+        ensure_admin()
+        mark_orphan_runs()
+        bootstrapped = True
+
+
+def mark_orphan_runs():
+    """Execuções 'running' de um processo anterior do painel nunca vão terminar."""
+    conn = db_connect()
+    conn.execute(
+        """
+        UPDATE source_runs
+        SET status = 'fail', finished_at = ?, error_message = 'Interrompida: o painel reiniciou durante a execução'
+        WHERE status = 'running'
+        """,
+        (utcnow_iso(),),
+    )
+    conn.commit()
+    conn.close()
+
+
+def start_scheduler_safe():
+    """Sobe o scheduler fora do import do modulo.
+
+    Se scheduler.start() roda durante o import de app.py, a thread do APScheduler
+    tenta reconstituir os jobs (cujo func_ref aponta para "app:...") e trava no
+    lock de import, enquanto a MainThread trava esperando o jobstore -> deadlock
+    e o gunicorn nunca termina de carregar a app.
+    """
+    with scheduler_boot_lock:
+        if scheduler_started:
+            return
+        try:
+            start_scheduler_once()
+        except Exception:
+            app.logger.exception("falha ao iniciar o scheduler")
 
 
 @app.before_request
 def bootstrap():
-    init_db()
-    ensure_admin()
-    start_scheduler_once()
+    bootstrap_once()
+    if not scheduler_started:
+        start_scheduler_safe()
+
+
+bootstrap_once()
+threading.Timer(5, start_scheduler_safe).start()
 
 
 @app.get("/login")
@@ -868,6 +1128,28 @@ def login_submit():
     return redirect(url_for("login"))
 
 
+@app.post("/admin/password")
+@login_required
+def change_admin_password():
+    db = get_db()
+    admin = db.execute("SELECT * FROM admins WHERE id = ?", (session["admin_id"],)).fetchone()
+    current = request.form.get("current_password", "")
+    new = request.form.get("new_password", "")
+    if admin is None or not check_password_hash(admin["password_hash"], current):
+        flash("Senha atual incorreta", "error")
+        return back()
+    if new != request.form.get("confirm_password", ""):
+        flash("A confirmação não confere com a nova senha", "error")
+        return back()
+    if len(new) < 12:
+        flash("A nova senha deve ter no mínimo 12 caracteres", "error")
+        return back()
+    db.execute("UPDATE admins SET password_hash = ? WHERE id = ?", (generate_password_hash(new), admin["id"]))
+    db.commit()
+    flash("Senha do painel alterada", "success")
+    return back()
+
+
 @app.post("/logout")
 def logout():
     session.clear()
@@ -878,7 +1160,7 @@ def logout():
 def handle_value_error(exc):
     flash(str(exc), "error")
     if session.get("admin_id"):
-        return redirect(url_for("index"))
+        return back()
     return redirect(url_for("login"))
 
 
@@ -886,7 +1168,7 @@ def handle_value_error(exc):
 def handle_runtime_error(exc):
     flash(str(exc), "error")
     if session.get("admin_id"):
-        return redirect(url_for("index"))
+        return back()
     return redirect(url_for("login"))
 
 
@@ -894,24 +1176,24 @@ def handle_runtime_error(exc):
 def handle_db_integrity_error(_exc):
     flash("Registro duplicado ou inválido para esta operação", "error")
     if session.get("admin_id"):
-        return redirect(url_for("index"))
+        return back()
     return redirect(url_for("login"))
 
 
-@app.get("/")
-@login_required
-def index():
-    db = get_db()
+def load_domains(db):
+    rows = db.execute("SELECT * FROM domains ORDER BY name").fetchall()
+    return [dict(r) for r in rows]
+
+
+def build_overview(db):
     accounts_raw = db.execute(
         """
         SELECT a.*,
           (SELECT COUNT(*) FROM source_accounts s WHERE s.local_account_id = a.id) AS source_count
         FROM local_accounts a
-        ORDER BY a.created_at DESC
+        ORDER BY a.email
         """
     ).fetchall()
-
-    # Last sync per account (max finished_at from source_runs)
     last_sync_rows = db.execute(
         """
         SELECT s.local_account_id, MAX(r.finished_at) AS last_sync
@@ -923,15 +1205,36 @@ def index():
     ).fetchall()
     last_sync_map = {row["local_account_id"]: row["last_sync"] for row in last_sync_rows}
 
-    # Build enriched account dicts (sqlite3.Row is read-only, so convert to dict)
     accounts = []
     for row in accounts_raw:
         a = dict(row)
-        a["maildir_size"] = maildir_size_fmt(a["email"])
+        a.pop("password_hash", None)
+        a.pop("password_encrypted", None)  # nunca vai para o frontend
+        a["local_part"], _, a["domain"] = a["email"].partition("@")
+        a["domain"] = a["domain"].lower()
+        a["maildir_bytes"] = maildir_size_bytes(a["email"])
+        a["maildir_size"] = _format_bytes(a["maildir_bytes"])
         raw_sync = last_sync_map.get(a["id"])
         a["last_sync"] = _fmt_brt(raw_sync) if raw_sync else None
+        a["created_at_fmt"] = _fmt_brt(a.get("created_at"))
         accounts.append(a)
 
+    domains = load_domains(db)
+    known = {d["name"] for d in domains}
+    # contas de domínios não cadastrados continuam aparecendo
+    for extra in sorted({a["domain"] for a in accounts} - known):
+        domains.append({"id": None, "name": extra, "label": "", "notes": "", "created_at": None})
+    for d in domains:
+        d["accounts"] = [a for a in accounts if a["domain"] == d["name"]]
+        d["count"] = len(d["accounts"])
+        d["active"] = sum(1 for a in d["accounts"] if a["enabled"])
+        sizes = [a["maildir_bytes"] for a in d["accounts"]]
+        d["size_bytes"] = sum(v for v in sizes if v) if sizes else 0
+        d["size_partial"] = any(v is None for v in sizes)
+    return accounts, domains
+
+
+def load_sources(db):
     sources_raw = db.execute(
         """
         SELECT s.*, a.email AS local_email,
@@ -948,38 +1251,79 @@ def index():
     ).fetchall()
     sources = []
     for row in sources_raw:
-        s = dict(row)
-        s.pop("password1_encrypted", None)  # never send to frontend
-        if s.get("last_sync_at"):
-            s["last_sync_at"] = _fmt_brt(s["last_sync_at"])
-        # Next scheduled run
-        job = scheduler.get_job(scheduler_job_id(s["id"]))
-        if job and job.next_run_time:
-            s["next_run"] = _fmt_brt(job.next_run_time.isoformat())
-        else:
-            s["next_run"] = None
-        sources.append(s)
+        src = dict(row)
+        src.pop("password1_encrypted", None)  # never send to frontend
+        if src.get("last_sync_at"):
+            src["last_sync_at"] = _fmt_brt(src["last_sync_at"])
+        job = scheduler.get_job(scheduler_job_id(src["id"]))
+        src["next_run"] = _fmt_brt(job.next_run_time.isoformat()) if job and job.next_run_time else None
+        sources.append(src)
+    return sources
 
-    with running_sources_lock:
-        running_source_ids = list(running_sources)
-    runs = db.execute(
+
+@app.context_processor
+def inject_brand():
+    """Nome e logo do painel (também na tela de login)."""
+    logo = BRAND_LOGO
+    if not logo.startswith(("http://", "https://", "/")):
+        logo = url_for("static", filename=logo)
+    return {"brand": {"name": BRAND_NAME, "owner": BRAND_OWNER, "logo": logo}}
+
+
+@app.context_processor
+def inject_nav():
+    """Domínios na barra lateral de todas as páginas logadas."""
+    if not session.get("admin_id"):
+        return {}
+    db = get_db()
+    rows = db.execute(
         """
-        SELECT r.*, s.source_name, a.email AS local_email
-        FROM source_runs r
-        JOIN source_accounts s ON s.id = r.source_id
-        JOIN local_accounts a ON a.id = r.local_account_id
-        ORDER BY r.started_at DESC
-        LIMIT 40
+        SELECT d.name, d.label,
+          (SELECT COUNT(*) FROM local_accounts a WHERE lower(substr(a.email, instr(a.email, '@') + 1)) = d.name) AS n
+        FROM domains d ORDER BY d.name
         """
     ).fetchall()
+    return {
+        "nav_domains": [dict(r) for r in rows],
+        "public_imap": {"host": PUBLIC_IMAP_HOST, "imap": PUBLIC_IMAP_PORT, "smtp": PUBLIC_SMTP_PORT},
+    }
+
+
+@app.get("/")
+@login_required
+def index():
+    return render_overview(None)
+
+
+@app.get("/dominio/<name>")
+@login_required
+def domain_page(name):
+    return render_overview(name.lower())
+
+
+def render_overview(selected):
+    db = get_db()
+    accounts, domains = build_overview(db)
+    if selected and selected not in {d["name"] for d in domains}:
+        abort(404)
+    shown = [d for d in domains if d["name"] == selected] if selected else domains
+    totals = {
+        "domains": len(domains),
+        "accounts": len(accounts),
+        "active": sum(1 for a in accounts if a["enabled"]),
+        "size_bytes": sum(d["size_bytes"] for d in domains),
+        "sources": sum(a["source_count"] for a in accounts),
+    }
     return render_template(
         "index.html",
         accounts=accounts,
-        sources=sources,
-        runs=runs,
-        running_source_ids=running_source_ids,
-        roundcube_test_url=ROUND_CUBE_TEST_URL,
-        roundcube_prod_url=ROUND_CUBE_PROD_URL,
+        domains=domains,
+        shown=shown,
+        selected=selected,
+        totals=totals,
+        sources=load_sources(db),
+        active="domain" if selected else "overview",
+        active_domain=selected,
     )
 
 
@@ -1003,21 +1347,29 @@ def logs_page():
             r["started_at_fmt"] = _fmt_brt(r["started_at"])
         else:
             r["started_at_fmt"] = "—"
-    return render_template("logs.html", runs=runs)
+    return render_template("logs.html", runs=runs, active="logs")
 
 
 @app.post("/accounts")
 @login_required
 def create_account():
     email = request.form.get("email", "").strip().lower()
+    if not email:
+        local_part = request.form.get("local_part", "").strip().lower()
+        domain = request.form.get("domain", "").strip().lower()
+        if not LOCAL_PART_RE.match(local_part):
+            raise ValueError("Nome da caixa inválido: use letras, números, ponto, hífen ou sublinhado")
+        email = f"{local_part}@{domain}"
     validate_email(email)
+    db = get_db()
+    if db.execute("SELECT 1 FROM domains WHERE name = ?", (email_domain(email),)).fetchone() is None:
+        raise ValueError(f"O domínio {email_domain(email)} não está cadastrado. Cadastre-o em Domínios primeiro.")
     password = generate_password()
     password_hash = generate_sha512_crypt_hash(password)
     password_encrypted = encrypt_secret(password)
 
     ensure_maildir(email)
 
-    db = get_db()
     now = utcnow_iso()
     db.execute(
         """
@@ -1028,7 +1380,7 @@ def create_account():
     )
     sync_dovecot_users_file_or_rollback(db, email=email, password=password)
     flash(f"Conta criada: {email}. Senha (mostrar 1x): {password}", "success")
-    return redirect(url_for("index"))
+    return back()
 
 
 @app.post("/accounts/<int:account_id>/reset-password")
@@ -1038,7 +1390,7 @@ def reset_account_password(account_id):
     account = db.execute("SELECT * FROM local_accounts WHERE id = ?", (account_id,)).fetchone()
     if account is None:
         flash("Conta não encontrada", "error")
-        return redirect(url_for("index"))
+        return back()
     password = generate_password()
     password_hash = generate_sha512_crypt_hash(password)
     password_encrypted = encrypt_secret(password)
@@ -1053,7 +1405,7 @@ def reset_account_password(account_id):
     )
     sync_dovecot_users_file_or_rollback(db, email=account["email"], password=password)
     flash(f"Senha resetada para {account['email']}. Senha (mostrar 1x): {password}", "success")
-    return redirect(url_for("index"))
+    return back()
 
 
 @app.post("/accounts/<int:account_id>/set-password")
@@ -1063,7 +1415,7 @@ def set_account_password(account_id):
     account = db.execute("SELECT * FROM local_accounts WHERE id = ?", (account_id,)).fetchone()
     if account is None:
         flash("Conta não encontrada", "error")
-        return redirect(url_for("index"))
+        return back()
     password = request.form.get("new_password", "")
     validate_local_password(password)
     password_hash = generate_sha512_crypt_hash(password)
@@ -1079,7 +1431,7 @@ def set_account_password(account_id):
     )
     sync_dovecot_users_file_or_rollback(db, email=account["email"], password=password)
     flash(f"Senha alterada manualmente para {account['email']}", "success")
-    return redirect(url_for("index"))
+    return back()
 
 
 @app.post("/accounts/<int:account_id>/toggle")
@@ -1089,7 +1441,7 @@ def toggle_account(account_id):
     account = db.execute("SELECT * FROM local_accounts WHERE id = ?", (account_id,)).fetchone()
     if account is None:
         flash("Conta não encontrada", "error")
-        return redirect(url_for("index"))
+        return back()
     new_enabled = 0 if account["enabled"] else 1
     db.execute(
         "UPDATE local_accounts SET enabled = ?, updated_at = ? WHERE id = ?",
@@ -1098,7 +1450,7 @@ def toggle_account(account_id):
     sync_dovecot_users_file_or_rollback(db)
     state = "ativada" if new_enabled else "desativada"
     flash(f"Conta {account['email']} {state}", "success")
-    return redirect(url_for("index"))
+    return back()
 
 
 @app.post("/accounts/<int:account_id>/delete")
@@ -1108,11 +1460,11 @@ def delete_account(account_id):
     account = db.execute("SELECT * FROM local_accounts WHERE id = ?", (account_id,)).fetchone()
     if account is None:
         flash("Conta não encontrada", "error")
-        return redirect(url_for("index"))
+        return back()
     db.execute("DELETE FROM local_accounts WHERE id = ?", (account_id,))
     sync_dovecot_users_file_or_rollback(db)
     flash(f"Conta removida do painel: {account['email']} (Maildir preservado)", "success")
-    return redirect(url_for("index"))
+    return back()
 
 
 @app.post("/sources")
@@ -1167,7 +1519,7 @@ def create_source():
     source_id = db.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
     sync_scheduler_for_source(source_id)
     flash("Source IMAP criada", "success")
-    return redirect(url_for("index"))
+    return back()
 
 
 @app.post("/sources/<int:source_id>/update")
@@ -1177,7 +1529,7 @@ def update_source(source_id):
     source = db.execute("SELECT * FROM source_accounts WHERE id = ?", (source_id,)).fetchone()
     if source is None:
         flash("Source não encontrada", "error")
-        return redirect(url_for("index"))
+        return back()
 
     source_name = request.form.get("source_name", "").strip() or source["source_name"]
     host1 = request.form.get("host1", "").strip()
@@ -1227,7 +1579,7 @@ def update_source(source_id):
     db.commit()
     sync_scheduler_for_source(source_id)
     flash("Source atualizada", "success")
-    return redirect(url_for("index"))
+    return back()
 
 
 @app.post("/sources/<int:source_id>/toggle-schedule")
@@ -1237,7 +1589,7 @@ def toggle_source_schedule(source_id):
     source = db.execute("SELECT * FROM source_accounts WHERE id = ?", (source_id,)).fetchone()
     if source is None:
         flash("Source não encontrada", "error")
-        return redirect(url_for("index"))
+        return back()
     new_enabled = 0 if source["schedule_enabled"] else 1
     db.execute(
         "UPDATE source_accounts SET schedule_enabled = ? WHERE id = ?",
@@ -1246,7 +1598,7 @@ def toggle_source_schedule(source_id):
     db.commit()
     sync_scheduler_for_source(source_id)
     flash("Schedule atualizado", "success")
-    return redirect(url_for("index"))
+    return back()
 
 
 @app.post("/sources/<int:source_id>/import-now")
@@ -1257,38 +1609,7 @@ def import_now(source_id):
         flash("Importação iniciada", "success")
     else:
         flash("Já existe uma importação em execução para essa source", "error")
-    return redirect(url_for("index"))
-
-
-@app.post("/sources/<int:source_id>/kill")
-@login_required
-def kill_source(source_id):
-    """Envia SIGKILL ao processo imapsync de uma source travada."""
-    with running_sources_lock:
-        is_running = source_id in running_sources
-    if not is_running:
-        flash("Sync não está em execução.", "error")
-        return redirect(url_for("index"))
-
-    with running_exec_ids_lock:
-        entry = running_exec_ids.get(source_id)
-
-    user1 = entry[1] if entry else None
-    killed = False
-    try:
-        client = docker.from_env()
-        container = client.containers.get(IMAPSYNC_CONTAINER)
-        if user1:
-            result = container.exec_run(["pkill", "-9", "-f", f"imapsync.*{user1}"])
-            killed = result.exit_code in (0, 1)  # 1 = no process found (already dead)
-        if not killed:
-            # Fallback: kill all imapsync processes in the container
-            container.exec_run(["pkill", "-9", "imapsync"])
-        flash("Sinal de interrupção enviado ao imapsync.", "success")
-    except Exception as exc:
-        flash(f"Erro ao interromper sync: {exc}", "error")
-
-    return redirect(url_for("index"))
+    return back()
 
 
 @app.post("/sources/<int:source_id>/delete")
@@ -1298,14 +1619,14 @@ def delete_source(source_id):
     source = db.execute("SELECT * FROM source_accounts WHERE id = ?", (source_id,)).fetchone()
     if source is None:
         flash("Source não encontrada", "error")
-        return redirect(url_for("index"))
+        return back()
     db.execute("DELETE FROM source_accounts WHERE id = ?", (source_id,))
     db.commit()
     job = scheduler.get_job(scheduler_job_id(source_id))
     if job:
         scheduler.remove_job(job.id)
     flash("Source removida", "success")
-    return redirect(url_for("index"))
+    return back()
 
 
 @app.get("/runs/<int:run_id>/log")
@@ -1329,11 +1650,11 @@ def validate_credentials(account_id):
     account = db.execute("SELECT * FROM local_accounts WHERE id = ?", (account_id,)).fetchone()
     if account is None:
         flash("Conta não encontrada", "error")
-        return redirect(url_for("index"))
+        return back()
     password = request.form.get("validate_password", "")
     if not password:
         flash("Informe a senha para validação", "error")
-        return redirect(url_for("index"))
+        return back()
     try:
         # Always rebuild users file before testing to avoid stale/truncated legacy lines.
         rebuild_dovecot_users_file(db)
@@ -1346,7 +1667,7 @@ def validate_credentials(account_id):
                 "Use Alterar senha/Reset e tente novamente.",
                 "error",
             )
-            return redirect(url_for("index"))
+            return back()
 
         client = docker.from_env()
         container = get_running_container(client, DOVECOT_IMAP_HOST, wait_timeout=45)
@@ -1422,7 +1743,528 @@ def validate_credentials(account_id):
             )
     except (APIError, NotFound, Exception) as exc:
         flash(f"Erro ao validar credenciais: {exc}", "error")
-    return redirect(url_for("index"))
+    return back()
+
+
+@app.post("/accounts/<int:account_id>/webmail-login")
+@login_required
+def webmail_login(account_id):
+    db = get_db()
+    account = db.execute("SELECT * FROM local_accounts WHERE id = ?", (account_id,)).fetchone()
+    if account is None:
+        flash("Conta não encontrada", "error")
+        return back()
+    if not account["enabled"]:
+        flash("Ative a conta antes de abrir o webmail", "error")
+        return back()
+    token = issue_roundcube_autologin_token(db, account_id)
+    base_url = ROUND_CUBE_PROD_URL.rstrip("/") or ROUND_CUBE_TEST_URL.rstrip("/")
+    return redirect(f"{base_url}/?{urlencode({'_autologin': token})}")
+
+
+@app.post("/internal/roundcube/autologin")
+def roundcube_autologin_exchange():
+    token = request.form.get("token", "")
+    signature = request.headers.get("X-Autologin-Signature", "")
+    if not token or not MASTER_KEY:
+        return json_response({"ok": False, "error": "missing token"}, status=400)
+    expected = roundcube_autologin_signature(token)
+    if not hmac.compare_digest(signature, expected):
+        return json_response({"ok": False, "error": "invalid signature"}, status=403)
+
+    db = get_db()
+    now = datetime.now(timezone.utc)
+    row = db.execute(
+        """
+        SELECT t.*, a.email, a.password_encrypted, a.enabled
+        FROM roundcube_autologin_tokens t
+        JOIN local_accounts a ON a.id = t.local_account_id
+        WHERE t.token_hash = ?
+        """,
+        (token_hash(token),),
+    ).fetchone()
+    if row is None or row["used_at"] is not None or not row["enabled"]:
+        return json_response({"ok": False, "error": "invalid token"}, status=404)
+    expires = datetime.fromisoformat(row["expires_at"])
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    if expires < now:
+        return json_response({"ok": False, "error": "expired token"}, status=410)
+
+    db.execute(
+        "UPDATE roundcube_autologin_tokens SET used_at = ? WHERE token_hash = ?",
+        (now.isoformat(timespec="seconds"), row["token_hash"]),
+    )
+    db.commit()
+    return json_response(
+        {
+            "ok": True,
+            "email": row["email"],
+            "password": decrypt_secret(row["password_encrypted"]),
+        }
+    )
+
+
+# ══════════════════════════════════════════════════════════════ Domínios
+
+
+@app.get("/dominios")
+@login_required
+def domains_page():
+    db = get_db()
+    _accounts, domains = build_overview(db)
+    return render_template("domains.html", domains=domains, active="domains")
+
+
+@app.post("/dominios")
+@login_required
+def create_domain():
+    name = request.form.get("name", "").strip().lower().rstrip(".")
+    if name.startswith("@"):
+        name = name[1:]
+    validate_domain_name(name)
+    db = get_db()
+    db.execute(
+        "INSERT INTO domains (name, label, notes, created_at) VALUES (?, ?, ?, ?)",
+        (name, request.form.get("label", "").strip(), request.form.get("notes", "").strip(), utcnow_iso()),
+    )
+    db.commit()
+    write_local_domains_file(db)
+    flash(f"Domínio {name} cadastrado. Confira o DNS antes de criar as caixas.", "success")
+    return redirect(url_for("domains_page"))
+
+
+@app.post("/dominios/<int:domain_id>/update")
+@login_required
+def update_domain(domain_id):
+    db = get_db()
+    db.execute(
+        "UPDATE domains SET label = ?, notes = ? WHERE id = ?",
+        (request.form.get("label", "").strip(), request.form.get("notes", "").strip(), domain_id),
+    )
+    db.commit()
+    flash("Domínio atualizado", "success")
+    return back("domains_page")
+
+
+@app.post("/dominios/<int:domain_id>/delete")
+@login_required
+def delete_domain(domain_id):
+    db = get_db()
+    row = db.execute("SELECT * FROM domains WHERE id = ?", (domain_id,)).fetchone()
+    if row is None:
+        abort(404)
+    in_use = db.execute(
+        "SELECT COUNT(*) AS n FROM local_accounts WHERE lower(email) LIKE ?", (f"%@{row['name']}",)
+    ).fetchone()["n"]
+    if in_use:
+        raise ValueError(f"{row['name']} ainda tem {in_use} conta(s). Remova as contas antes de excluir o domínio.")
+    db.execute("DELETE FROM domains WHERE id = ?", (domain_id,))
+    db.commit()
+    write_local_domains_file(db)
+    flash(f"Domínio {row['name']} removido", "success")
+    return redirect(url_for("domains_page"))
+
+
+def _dns_query(resolver, name, rtype):
+    try:
+        return [r.to_text() for r in resolver.resolve(name, rtype)]
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.resolver.NoNameservers):
+        return []
+    except Exception:
+        return None
+
+
+def _txt_join(record):
+    # "parte1" "parte2" -> parte1parte2
+    return "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', record)) or record
+
+
+@app.get("/dominios/<int:domain_id>/dns")
+@login_required
+def domain_dns(domain_id):
+    db = get_db()
+    row = db.execute("SELECT * FROM domains WHERE id = ?", (domain_id,)).fetchone()
+    if row is None:
+        abort(404)
+    name = row["name"]
+    resolver = dns.resolver.Resolver()
+    resolver.nameservers = ["1.1.1.1", "8.8.8.8"]
+    resolver.timeout = 3
+    resolver.lifetime = 6
+
+    checks = []
+
+    def add(key, label, status, detail, hint=""):
+        checks.append({"key": key, "label": label, "status": status, "detail": detail, "hint": hint})
+
+    mx = _dns_query(resolver, name, "MX")
+    if mx is None:
+        add("mx", "Recebimento (MX)", "warn", "Falha ao consultar o DNS")
+    elif not mx:
+        add("mx", "Recebimento (MX)", "missing", "Sem registro MX", "Ative o Email Routing na Cloudflare e aponte o catch-all para o Worker mailin-inbound.")
+    else:
+        hosts = sorted(m.split()[-1].rstrip(".") for m in mx)
+        cf = all(h.endswith("mx.cloudflare.net") for h in hosts)
+        add("mx", "Recebimento (MX)", "ok" if cf else "warn", ", ".join(hosts),
+            "" if cf else "O MX não aponta para a Cloudflare: o e-mail não chega a este servidor.")
+
+    txt = _dns_query(resolver, name, "TXT") or []
+    spf = [_txt_join(t) for t in txt if _txt_join(t).lower().startswith("v=spf1")]
+    if len(spf) > 1:
+        add("spf", "SPF", "warn", " | ".join(spf), "Há mais de um SPF: junte-os num registro só.")
+    elif spf:
+        add("spf", "SPF", "ok", spf[0])
+    else:
+        add("spf", "SPF", "missing", "Sem SPF na raiz do domínio")
+
+    dmarc = [_txt_join(t) for t in (_dns_query(resolver, f"_dmarc.{name}", "TXT") or [])]
+    dmarc = [t for t in dmarc if t.lower().startswith("v=dmarc1")]
+    add("dmarc", "DMARC", "ok" if dmarc else "missing", dmarc[0] if dmarc else "Sem _dmarc",
+        "" if dmarc else 'Crie TXT _dmarc com "v=DMARC1; p=none".')
+
+    dkim = _dns_query(resolver, f"resend._domainkey.{name}", "TXT") or []
+    add("dkim", "Assinatura de envio (DKIM Resend)", "ok" if dkim else "missing",
+        "resend._domainkey publicado" if dkim else "Sem resend._domainkey",
+        "" if dkim else "Adicione o domínio no Resend e publique os registros que ele pedir.")
+
+    bounce = _dns_query(resolver, f"send.{name}", "MX") or []
+    add("bounce", "Retorno de envio (send.)", "ok" if bounce else "missing",
+        ", ".join(b.split()[-1].rstrip(".") for b in bounce) if bounce else "Sem MX em send.",
+        "" if bounce else "Registro MX do subdomínio send, pedido pelo Resend.")
+
+    summary = "ok" if all(c["status"] == "ok" for c in checks) else (
+        "missing" if any(c["status"] == "missing" and c["key"] in {"mx", "dkim"} for c in checks) else "warn")
+    return json_response({"domain": name, "summary": summary, "checks": checks})
+
+
+# ══════════════════════════════════════════════════════════════ Caixa de e-mail (somente leitura)
+
+
+def _imap_utf7_decode(name):
+    """Nome de pasta IMAP (UTF-7 modificado, RFC 3501) -> texto."""
+    out, i = [], 0
+    while i < len(name):
+        if name[i] == "&":
+            j = name.find("-", i)
+            if j == -1:
+                out.append(name[i:])
+                break
+            chunk = name[i + 1 : j]
+            if not chunk:
+                out.append("&")
+            else:
+                import base64
+
+                b64 = chunk.replace(",", "/")
+                b64 += "=" * (-len(b64) % 4)
+                try:
+                    out.append(base64.b64decode(b64).decode("utf-16-be"))
+                except Exception:
+                    out.append(name[i : j + 1])
+            i = j + 1
+        else:
+            out.append(name[i])
+            i += 1
+    return "".join(out)
+
+
+def _imap_quote(value):
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+FOLDER_LABELS = {
+    "inbox": "Caixa de entrada", "sent": "Enviados", "sent items": "Enviados", "sent messages": "Enviados",
+    "drafts": "Rascunhos", "trash": "Lixeira", "deleted items": "Lixeira", "junk": "Spam", "spam": "Spam",
+    "archive": "Arquivo", "outbox": "Caixa de saída",
+}
+FOLDER_ORDER = ["inbox", "drafts", "sent", "archive", "junk", "trash"]
+
+
+def _folder_kind(raw, flags):
+    f = flags.lower()
+    for flag, kind in (("\\sent", "sent"), ("\\drafts", "drafts"), ("\\trash", "trash"), ("\\junk", "junk"), ("\\archive", "archive")):
+        if flag in f:
+            return kind
+    leaf = raw.split("/")[-1].split(".")[-1].lower()
+    if raw.upper() == "INBOX":
+        return "inbox"
+    return {"sent items": "sent", "sent messages": "sent", "deleted items": "trash", "spam": "junk"}.get(leaf, leaf if leaf in FOLDER_ORDER else "folder")
+
+
+class MailboxSession:
+    def __init__(self, account):
+        self.account = account
+        self.conn = imaplib.IMAP4(DOVECOT_IMAP_HOST, DOVECOT_IMAP_PORT, timeout=25)
+
+    def __enter__(self):
+        try:
+            self.conn.login(self.account["email"], decrypt_secret(self.account["password_encrypted"]))
+        except imaplib.IMAP4.error as exc:
+            self._close()
+            raise RuntimeError(f"O Dovecot recusou o login de {self.account['email']}: {exc}") from exc
+        return self
+
+    def __exit__(self, *_exc):
+        self._close()
+
+    def _close(self):
+        try:
+            self.conn.logout()
+        except Exception:
+            pass
+
+    def folders(self):
+        typ, data = self.conn.list()
+        folders = []
+        for line in data or []:
+            if not line:
+                continue
+            text = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)
+            m = re.match(r'\((?P<flags>[^)]*)\) (?P<delim>"[^"]*"|NIL) (?P<name>.+)$', text)
+            if not m:
+                continue
+            raw = m.group("name").strip()
+            if raw.startswith('"') and raw.endswith('"'):
+                raw = raw[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+            if "\\noselect" in m.group("flags").lower():
+                continue
+            kind = _folder_kind(raw, m.group("flags"))
+            display = _imap_utf7_decode(raw)
+            label = "Caixa de entrada" if raw.upper() == "INBOX" else FOLDER_LABELS.get(display.lower(), display)
+            folders.append({"raw": raw, "label": label, "kind": kind})
+        folders.sort(key=lambda f: (FOLDER_ORDER.index(f["kind"]) if f["kind"] in FOLDER_ORDER else 99, f["label"].lower()))
+        return folders
+
+    def select(self, folder):
+        typ, data = self.conn.select(_imap_quote(folder), readonly=True)
+        if typ != "OK":
+            raise RuntimeError(f"Pasta indisponível: {_imap_utf7_decode(folder)}")
+        return int((data or [b"0"])[0] or 0)
+
+    def search(self, query):
+        if not query:
+            typ, data = self.conn.uid("SEARCH", None, "ALL")
+        elif query.isascii():
+            q = _imap_quote(query)
+            typ, data = self.conn.uid("SEARCH", None, "OR", "FROM", q, "SUBJECT", q)
+        else:
+            self.conn.literal = query.encode("utf-8")
+            typ, data = self.conn.uid("SEARCH", "CHARSET", "UTF-8", "SUBJECT")
+        if typ != "OK":
+            return []
+        return [int(u) for u in (data[0] or b"").split()]
+
+    def headers(self, uids):
+        if not uids:
+            return []
+        typ, data = self.conn.uid(
+            "FETCH", ",".join(str(u) for u in uids),
+            "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE CONTENT-TYPE)])",
+        )
+        parser = email.parser.BytesHeaderParser(policy=email.policy.default)
+        out = {}
+        for item in data or []:
+            if not isinstance(item, tuple):
+                continue
+            meta = item[0].decode("utf-8", errors="replace")
+            uid = re.search(r"UID (\d+)", meta)
+            if not uid:
+                continue
+            size = re.search(r"RFC822\.SIZE (\d+)", meta)
+            flags = re.search(r"FLAGS \(([^)]*)\)", meta)
+            h = parser.parsebytes(item[1] or b"")
+            out[int(uid.group(1))] = {
+                "uid": int(uid.group(1)),
+                "from": _addr_display(h.get("from")),
+                "to": _addr_display(h.get("to")),
+                "subject": _safe_header(h.get("subject")) or "(sem assunto)",
+                "date": _date_display(h.get("date")),
+                "size": int(size.group(1)) if size else 0,
+                "seen": bool(flags and "\\Seen" in flags.group(1)),
+                "flagged": bool(flags and "\\Flagged" in flags.group(1)),
+                "multipart": "multipart/mixed" in str(h.get("content-type", "")).lower(),
+            }
+        return [out[u] for u in uids if u in out]
+
+    def raw_message(self, uid):
+        typ, data = self.conn.uid("FETCH", str(uid), "(BODY.PEEK[])")
+        for item in data or []:
+            if isinstance(item, tuple):
+                return item[1]
+        raise RuntimeError("Mensagem não encontrada")
+
+
+def _safe_header(value):
+    try:
+        return str(value or "").strip()
+    except Exception:
+        return ""
+
+
+def _addr_display(value):
+    if value is None:
+        return ""
+    try:
+        addrs = value.addresses
+        parts = [a.display_name or a.addr_spec for a in addrs]
+        return ", ".join(p for p in parts if p)
+    except Exception:
+        return _safe_header(value)
+
+
+def _date_display(value):
+    try:
+        dt = value.datetime
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        local = dt.astimezone(BRT)
+        today = datetime.now(BRT).date()
+        if local.date() == today:
+            return local.strftime("%H:%M")
+        if local.year == today.year:
+            return local.strftime("%d/%m %H:%M")
+        return local.strftime("%d/%m/%Y")
+    except Exception:
+        return _safe_header(value)[:16]
+
+
+def _get_account_or_404(account_id):
+    account = get_db().execute("SELECT * FROM local_accounts WHERE id = ?", (account_id,)).fetchone()
+    if account is None:
+        abort(404)
+    return account
+
+
+def _render_message(raw, allow_remote):
+    msg = email.message_from_bytes(raw, policy=email.policy.default)
+    body = msg.get_body(preferencelist=("html", "plain"))
+    html_doc, text = None, None
+    if body is not None:
+        try:
+            content = body.get_content()
+        except Exception:
+            content = (body.get_payload(decode=True) or b"").decode("utf-8", errors="replace")
+        if body.get_content_type() == "text/html":
+            # imagens embutidas (cid:) viram data: URI
+            import base64
+
+            for part in msg.walk():
+                cid = (part.get("Content-ID") or "").strip("<> ")
+                if cid and part.get_content_maintype() == "image":
+                    payload = part.get_payload(decode=True) or b""
+                    if len(payload) <= 3 * 1024 * 1024:
+                        uri = f"data:{part.get_content_type()};base64,{base64.b64encode(payload).decode()}"
+                        content = content.replace(f"cid:{cid}", uri)
+            img_src = "data: https: http:" if allow_remote else "data:"
+            csp = f"default-src 'none'; img-src {img_src}; style-src 'unsafe-inline'; font-src data:"
+            html_doc = (
+                f'<!doctype html><html><head><meta charset="utf-8">'
+                f'<meta http-equiv="Content-Security-Policy" content="{csp}">'
+                '<base target="_blank"><style>body{font:14px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;'
+                'margin:0;padding:20px;color:#07111f;background:#fff;word-wrap:break-word}img{max-width:100%;height:auto}'
+                'pre{white-space:pre-wrap}</style></head><body>' + content + "</body></html>"
+            )
+        else:
+            text = content
+    remote_images = bool(html_doc and re.search(r'<img[^>]+src=["\']?https?://', html_doc, re.I))
+    attachments = []
+    for idx, part in enumerate(msg.iter_attachments()):
+        payload = part.get_payload(decode=True) or b""
+        attachments.append({
+            "index": idx,
+            "filename": part.get_filename() or f"anexo-{idx + 1}",
+            "type": part.get_content_type(),
+            "size": len(payload),
+        })
+    return {
+        "subject": _safe_header(msg.get("subject")) or "(sem assunto)",
+        "from": _safe_header(msg.get("from")),
+        "to": _safe_header(msg.get("to")),
+        "cc": _safe_header(msg.get("cc")),
+        "date": _date_display(msg.get("date")) if msg.get("date") else "",
+        "date_full": _safe_header(msg.get("date")),
+        "html": html_doc,
+        "text": text,
+        "remote_images": remote_images,
+        "attachments": attachments,
+    }
+
+
+@app.get("/contas/<int:account_id>/caixa")
+@login_required
+def mailbox(account_id):
+    account = _get_account_or_404(account_id)
+    if not account["enabled"]:
+        raise ValueError("Ative a conta antes de abrir a caixa")
+    folder = request.args.get("pasta") or "INBOX"
+    query = (request.args.get("q") or "").strip()
+    page = max(1, int(request.args.get("p", "1") or 1))
+    uid = request.args.get("uid", type=int)
+    allow_remote = request.args.get("imagens") == "1"
+    with MailboxSession(account) as mb:
+        folders = mb.folders()
+        total_folder = mb.select(folder)
+        uids = sorted(mb.search(query), reverse=True)
+        pages = max(1, (len(uids) + MAILBOX_PAGE_SIZE - 1) // MAILBOX_PAGE_SIZE)
+        page = min(page, pages)
+        chunk = uids[(page - 1) * MAILBOX_PAGE_SIZE : page * MAILBOX_PAGE_SIZE]
+        messages = mb.headers(chunk)
+        message = _render_message(mb.raw_message(uid), allow_remote) if uid else None
+    current = next((f for f in folders if f["raw"] == folder), {"raw": folder, "label": _imap_utf7_decode(folder), "kind": "folder"})
+    return render_template(
+        "mailbox.html",
+        account=dict(account, domain=email_domain(account["email"])),
+        folders=folders,
+        folder=current,
+        total_folder=total_folder,
+        query=query,
+        page=page,
+        pages=pages,
+        found=len(uids),
+        messages=messages,
+        uid=uid,
+        message=message,
+        allow_remote=allow_remote,
+        active_domain=email_domain(account["email"]),
+    )
+
+
+@app.get("/contas/<int:account_id>/caixa/eml")
+@login_required
+def mailbox_eml(account_id):
+    account = _get_account_or_404(account_id)
+    folder = request.args.get("pasta") or "INBOX"
+    uid = request.args.get("uid", type=int) or abort(400)
+    with MailboxSession(account) as mb:
+        mb.select(folder)
+        raw = mb.raw_message(uid)
+    return Response(raw, mimetype="message/rfc822",
+                    headers={"Content-Disposition": f'attachment; filename="mensagem-{uid}.eml"'})
+
+
+@app.get("/contas/<int:account_id>/caixa/anexo")
+@login_required
+def mailbox_attachment(account_id):
+    account = _get_account_or_404(account_id)
+    folder = request.args.get("pasta") or "INBOX"
+    uid = request.args.get("uid", type=int) or abort(400)
+    n = request.args.get("n", type=int)
+    with MailboxSession(account) as mb:
+        mb.select(folder)
+        raw = mb.raw_message(uid)
+    msg = email.message_from_bytes(raw, policy=email.policy.default)
+    for idx, part in enumerate(msg.iter_attachments()):
+        if idx == n:
+            filename = (part.get_filename() or f"anexo-{idx + 1}").replace('"', "")
+            from urllib.parse import quote
+
+            return Response(
+                part.get_payload(decode=True) or b"",
+                mimetype="application/octet-stream",
+                headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+            )
+    abort(404)
 
 
 @app.post("/dovecot/reload")
@@ -1439,7 +2281,7 @@ def dovecot_reload():
             flash(f"Falha no reload dovecot: {output[:300]}", "error")
     except Exception as exc:
         flash(f"Falha no reload dovecot: {exc}", "error")
-    return redirect(url_for("index"))
+    return back()
 
 
 if __name__ == "__main__":
