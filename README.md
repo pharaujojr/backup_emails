@@ -135,6 +135,14 @@ Os dados ficam **fora** do repositório, na pasta pai de `stack/` (`MAIL_BASE`):
 
 ---
 
+## Licença
+
+O código deste repositório (painel, `inbound`, `mailout`, Worker, scripts e configurações) é distribuído sob a **[licença MIT](LICENSE)**. Pode usar, modificar, vender e hospedar para clientes; só mantenha o aviso de copyright. É fornecido sem garantia nenhuma.
+
+Os componentes de terceiros que o stack baixa e executa (Dovecot, Roundcube, imapsync, PostgreSQL, acme.sh etc.) **continuam sob as licenças próprias**, listadas em [CREDITS.md](CREDITS.md). O MIT vale só para o que está aqui.
+
+---
+
 ## Créditos
 
 Este projeto é uma cola entre ferramentas excelentes, mantidas por outras pessoas. Obrigado a todas elas. A lista completa, com links e licenças, está em **[CREDITS.md](CREDITS.md)**.

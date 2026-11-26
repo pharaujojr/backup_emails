@@ -41,4 +41,6 @@ Os ícones do painel são SVGs inline desenhados no estilo traço de 24px popula
 
 ---
 
+O código próprio deste repositório é MIT ([LICENSE](LICENSE)); cada projeto acima segue a sua licença.
+
 Esqueci alguém? Abra uma issue ou um PR.
